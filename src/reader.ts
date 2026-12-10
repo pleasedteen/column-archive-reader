@@ -28,9 +28,15 @@ import {
 import { CRC_INIT, crc32Buffer, crc32Update } from './crc';
 
 export interface DiagValue {
-  /** Raw diagnostic bytes; always present when readable is true (may be empty). */
+  /**
+   * Raw diagnostic bytes for values small enough to retain (may be empty).
+   * Large values leave this empty and carry a `range` instead so the full
+   * value can be streamed from disk without ever being resident in memory.
+   */
   bytes: Buffer;
   readable: boolean;
+  /** Absolute file range of a large value; stream this instead of `bytes`. */
+  range?: { offset: bigint; length: number };
 }
 
 export type RowClass = 'hit' | 'review';
@@ -57,6 +63,11 @@ export interface QueryResult {
   rows: QueryRow[];
   skippedRows: number;
   poisonedPages: PageFault[];
+}
+
+interface ExtractedBlob {
+  bytes?: Buffer;
+  range?: { offset: bigint; length: number };
 }
 
 interface Segment {
@@ -88,6 +99,12 @@ class SortedWanted {
 }
 
 const STREAM_CHUNK = 1 * 1024 * 1024;
+/**
+ * Diagnostic values at or below this size are retained inline in the query
+ * result. Larger values are represented by a file range and streamed by the
+ * caller, so a multi-hundred-MiB value never becomes resident at query time.
+ */
+const MAX_INLINE_VALUE = 4 * 1024 * 1024;
 const EMPTY_BUF = Buffer.alloc(0);
 
 export class ArchiveReader {
@@ -190,15 +207,17 @@ export class ArchiveReader {
 
   /**
    * Read a blob page and extract only `wantedRows`, streaming the value region.
+   * Values up to MAX_INLINE_VALUE are returned as bytes; larger values are
+   * returned as absolute file ranges so the caller can stream them later.
    * Throws (page fault) on any CRC/boundary/truncation problem.
    */
   private async streamBlobPage(
     seg: Segment,
     wantedRows: Iterable<number>,
     chunk: Buffer,
-  ): Promise<Map<number, Buffer>> {
+  ): Promise<Map<number, ExtractedBlob>> {
     const wanted = new SortedWanted(wantedRows, seg.entry.firstRow);
-    const out = new Map<number, Buffer>();
+    const out = new Map<number, ExtractedBlob>();
     if (wanted.size === 0) return out;
 
     const n = seg.frame.rowCount;
@@ -258,7 +277,7 @@ export class ArchiveReader {
       // Zero-length value (start === end), including a page whose whole value
       // region is empty: it is readable as an empty buffer without any window.
       if (start === end) {
-        out.set(seg.entry.firstRow + local, EMPTY_BUF);
+        out.set(seg.entry.firstRow + local, { bytes: EMPTY_BUF });
         wanted.advance();
         continue;
       }
@@ -270,11 +289,18 @@ export class ArchiveReader {
         if (consumed >= valuesLen) throw new Error('internal: window advanced past value region');
         await ensureWindow();
       }
-      // A value larger than one chunk keeps loading windows until `end` is
-      // buffered. Assemble it by filling a pre-sized result buffer with global
-      // value-region offsets, which avoids mixing window-relative coordinates.
-      if (end <= winStart + winLen) {
-        out.set(seg.entry.firstRow + local, copyRange(start, end));
+
+      if (end - start > MAX_INLINE_VALUE) {
+        // Large value: hand the caller a file range. Its bytes become readable
+        // only after the page CRC passes, which happens once the drain below
+        // has checksummed the whole value region. Advancing windows while the
+        // value enters the buffer keeps later sparse rows cheap.
+        out.set(seg.entry.firstRow + local, {
+          range: { offset: valuesBase + BigInt(start), length: end - start },
+        });
+        while (consumed < end) await ensureWindow();
+      } else if (end <= winStart + winLen) {
+        out.set(seg.entry.firstRow + local, { bytes: copyRange(start, end) });
       } else {
         const result = Buffer.allocUnsafe(end - start);
         let filled = 0; // bytes of this value copied so far
@@ -290,7 +316,7 @@ export class ArchiveReader {
           await ensureWindow();
         }
         if (filled !== end - start) throw new Error('internal: partial blob assembly');
-        out.set(seg.entry.firstRow + local, result);
+        out.set(seg.entry.firstRow + local, { bytes: result });
       }
       wanted.advance();
     }
@@ -430,7 +456,7 @@ export class ArchiveReader {
     // ---- Column 2: diagnostics, streamed, only returned rows ---------------
     const rows: QueryRow[] = new Array(returned.length);
     const diagState = new Uint8Array(totalRows); // 0 unknown, 1 readable, 3 unreadable
-    const diagBytes = new Map<number, Buffer>();
+    const diagBlobs = new Map<number, ExtractedBlob>();
 
     for (const seg of segments[COLUMN_DIAG]) {
       const base = seg.entry.firstRow;
@@ -449,7 +475,7 @@ export class ArchiveReader {
           // every byte of every page is validated exactly once.
           const extracted = await this.streamBlobPage(seg, wanted, smallBuf);
           for (const [r, value] of extracted) {
-            diagBytes.set(r, value);
+            diagBlobs.set(r, value);
             diagState[r] = 1;
           }
         } else {
@@ -468,6 +494,7 @@ export class ArchiveReader {
       const svc = serviceStatus[r];
       const dur = durationStatus[r];
       const cls: RowClass = svc === 1 && dur === 1 ? 'hit' : 'review';
+      const blob = diagBlobs.get(r);
       rows[k] = {
         row: r,
         class: cls,
@@ -475,7 +502,7 @@ export class ArchiveReader {
         durationMs: dur === 1 || dur === 2 ? (durations.get(r) ?? null) : null,
         diag:
           diagState[r] === 1
-            ? { bytes: diagBytes.get(r) ?? EMPTY_BUF, readable: true }
+            ? { bytes: blob?.bytes ?? EMPTY_BUF, readable: true, range: blob?.range }
             : { bytes: EMPTY_BUF, readable: false },
       };
     }
@@ -490,6 +517,32 @@ export class ArchiveReader {
     });
 
     return { service, minDurationMs, totalRows, rows, skippedRows, poisonedPages };
+  }
+
+  /**
+   * Stream the raw bytes of a large diagnostic value by absolute file range,
+   * one chunk at a time. The range's page CRC was already validated by the
+   * query that produced the row; nothing is retained between chunks.
+   */
+  /**
+   * Stream the raw bytes of a large diagnostic value by absolute file range.
+   * The range's page CRC was already validated by the query that produced the
+   * row. The returned buffer is reused by the next chunk, so callers must
+   * consume (copy or encode) it before requesting the following chunk; nothing
+   * large is retained. A small first chunk is used so startup cost stays low.
+   */
+  async *streamRange(offset: bigint, length: number): AsyncGenerator<Buffer> {
+    let remaining = length;
+    let pos = offset;
+    const chunk = Buffer.allocUnsafe(Math.min(256 * 1024, Math.max(1, length)));
+    while (remaining > 0) {
+      const want = Math.min(chunk.length, remaining);
+      const res = await this.fh.read(chunk, 0, want, pos);
+      if (res.bytesRead !== want) throw new Error('diagnostic range truncated');
+      yield chunk.subarray(0, want);
+      remaining -= want;
+      pos += BigInt(want);
+    }
   }
 
   /** Checksum an unneeded page without retaining any of its bytes. */

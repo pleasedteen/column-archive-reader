@@ -9,8 +9,42 @@
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { URL } from 'node:url';
-import { ArchiveReader } from './reader';
-import { resultToJson } from './query-cli';
+import { ArchiveReader, type QueryResult } from './reader';
+import { writeResultJson } from './query-cli';
+
+/**
+ * Serialize a query result to a writable response, streaming large diagnostics
+ * from disk instead of building the whole JSON in memory. Respects backpressure
+ * so a 224 MiB diagnostic does not accumulate in the socket buffer.
+ */
+async function sendQueryResult(
+  reader: ArchiveReader,
+  result: QueryResult,
+  res: ServerResponse,
+): Promise<void> {
+  const write = (text: string): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      if (text.length === 0) return resolve();
+      const done = () => {
+        res.off('error', onError);
+        resolve();
+      };
+      const onError = (err: Error): void => {
+        res.off('drain', done);
+        reject(err);
+      };
+      res.on('error', onError);
+      if (res.write(text)) done();
+      else res.once('drain', done);
+    });
+  try {
+    await writeResultJson(reader, result, write);
+  } catch (err) {
+    res.destroy(err as Error);
+    return;
+  }
+  res.end();
+}
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -46,8 +80,14 @@ async function main(): Promise<void> {
       }
       reader
         .query(service, minDurationMs)
-        .then((result) => send(res, 200, resultToJson(result)))
-        .catch((err: Error) => send(res, 500, JSON.stringify({ error: err.message })));
+        .then((result) => {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          return sendQueryResult(reader, result, res);
+        })
+        .catch((err: Error) => {
+          if (!res.headersSent) send(res, 500, JSON.stringify({ error: err.message }));
+          else res.destroy(err);
+        });
       return;
     }
     send(res, 404, JSON.stringify({ error: 'not found' }));

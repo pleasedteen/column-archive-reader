@@ -53,6 +53,139 @@ const DURATION_PAGE_ROWS = 4000;
 const BIG_DIAG_ROWS = 60_000;
 const SCRATCH_SIZE = 256 * 1024;
 
+/**
+ * Share of the big diagnostic page's raw bytes owned by a single hit row
+ * (192 MiB of 224 MiB). The rest is shared by the page's other rows, one of
+ * which (the page's last row) is deliberately not a hit so corruption there
+ * can be distinguished from corruption of the hit itself.
+ */
+export const BIG_ROW_SHARE = 192 / 224;
+/** Chunk size used for deterministic diagnostic fill; verification relies on it. */
+export const DIAG_FILL_CHUNK = SCRATCH_SIZE;
+/** Service of the deliberately non-hit tail row used by the corruption round. */
+const TAIL_ROW_SERVICE = 'auth';
+const TAIL_ROW_DURATION = 10;
+
+export interface Dataset {
+  rows: number;
+  targetService: string;
+  minDurationMs: number;
+  seed: number;
+  serviceOf: string[];
+  durationOf: Int32Array;
+  diagSizeOf: Int32Array;
+  bigDiagRows: number;
+  bigPageRawBytes: number;
+  /** First row of the big page that owns BIG_ROW_SHARE of its values. */
+  bigHitRow: number;
+  bigHitRawBytes: number;
+  /** Last row of the big page; forced to be a non-hit so corruption is isolated. */
+  corruptedTailRow: number;
+  tailFirstRow: number;
+  tailRawBytes: number;
+}
+
+/**
+ * Derive the entire deterministic dataset without writing anything. Both the
+ * generator and the reconciliation replay use this, so expected row values,
+ * diagnostic sizes and the oversized hit row are identical by construction.
+ */
+export function deriveDataset(opts: GenerateOptions): Dataset {
+  const rand = mulberry32(opts.seed);
+  const serviceOf = new Array<string>(opts.rows);
+  const durationOf = new Int32Array(opts.rows);
+  const diagSizeOf = new Int32Array(opts.rows);
+
+  serviceOf[0] = opts.targetService;
+  durationOf[0] = opts.minDurationMs;
+  diagSizeOf[0] = 0;
+
+  const bigDiagRows = Math.min(BIG_DIAG_ROWS, opts.rows - 1);
+  const bigPageBudget = Math.round((opts.bigPageBytes * bigDiagRows) / BIG_DIAG_ROWS);
+
+  for (let r = 1; r < opts.rows; r++) {
+    serviceOf[r] = SERVICES[Math.floor(rand() * SERVICES.length)];
+    durationOf[r] =
+      rand() < 0.007 ? opts.minDurationMs + Math.floor(rand() * 500) : 1 + Math.floor(rand() * 900);
+    if (r <= bigDiagRows) {
+      diagSizeOf[r] = Math.max(1, Math.floor(bigPageBudget / bigDiagRows));
+    } else {
+      diagSizeOf[r] = 64 + ((r * 37) % 900);
+      if (r % 97 === 0) diagSizeOf[r] = 0;
+    }
+  }
+
+  const bigHitRow = 1;
+  const corruptedTailRow = bigDiagRows >= 2 ? bigDiagRows : -1;
+  if (bigDiagRows >= 1) {
+    serviceOf[bigHitRow] = opts.targetService;
+    durationOf[bigHitRow] = opts.minDurationMs;
+  }
+  if (corruptedTailRow > 0) {
+    serviceOf[corruptedTailRow] = TAIL_ROW_SERVICE;
+    durationOf[corruptedTailRow] = TAIL_ROW_DURATION;
+  }
+
+  // Reconcile the big page to exactly bigPageBudget raw bytes: the oversized
+  // hit row takes BIG_ROW_SHARE, the page's other rows share the remainder,
+  // with any leftover assigned to the page's final (non-hit) row.
+  let bigHitRawBytes = 0;
+  if (bigDiagRows >= 1) {
+    bigHitRawBytes = Math.round(bigPageBudget * BIG_ROW_SHARE);
+    if (bigDiagRows === 1) bigHitRawBytes = bigPageBudget;
+    const restRows = bigDiagRows - 1;
+    const restBudget = bigPageBudget - bigHitRawBytes;
+    if (restRows > 0) {
+      const base = Math.floor(restBudget / restRows);
+      let assigned = 0;
+      for (let r = 2; r <= bigDiagRows; r++) {
+        diagSizeOf[r] = base;
+        assigned += base;
+      }
+      const remainder = restBudget - assigned;
+      if (remainder < 0) throw new Error('big page reconciliation produced negative size');
+      diagSizeOf[bigDiagRows] += remainder;
+    }
+    diagSizeOf[bigHitRow] = bigHitRawBytes;
+  }
+  let bigRaw = 0;
+  for (let r = 1; r <= bigDiagRows; r++) bigRaw += diagSizeOf[r];
+  if (bigRaw !== bigPageBudget) throw new Error('internal: big page budget mismatch');
+
+  const tailFirstRow = bigDiagRows + 1;
+  let tailRaw = 0;
+  for (let r = tailFirstRow; r < opts.rows; r++) tailRaw += diagSizeOf[r];
+
+  return {
+    rows: opts.rows,
+    targetService: opts.targetService,
+    minDurationMs: opts.minDurationMs,
+    seed: opts.seed,
+    serviceOf,
+    durationOf,
+    diagSizeOf,
+    bigDiagRows,
+    bigPageRawBytes: bigRaw,
+    bigHitRow,
+    bigHitRawBytes,
+    corruptedTailRow,
+    tailFirstRow,
+    tailRawBytes: tailRaw,
+  };
+}
+
+/** Yield the deterministic raw bytes of one diagnostic row, chunk by chunk. */
+export function* diagChunks(row: number, size: number, seed: number): Generator<Buffer> {
+  let offset = 0;
+  while (offset < size) {
+    const take = Math.min(DIAG_FILL_CHUNK, size - offset);
+    const chunk = Buffer.allocUnsafe(take);
+    fillDiag(chunk, take, row, size, seed, offset);
+    yield chunk;
+    offset += take;
+  }
+}
+
 /** Deterministic PRNG (mulberry32). */
 export function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -77,7 +210,7 @@ export interface GenerateSummary extends GenerateOptions {
   file: string;
   bytes: number;
   pages: number;
-  bigDiagPage: { firstRow: number; rowCount: number; rawBytes: number };
+  bigDiagPage: { firstRow: number; rowCount: number; rawBytes: number; bigRow: number; bigRowBytes: number };
   smallDiagPage: { firstRow: number; rowCount: number; rawBytes: number };
 }
 
@@ -147,56 +280,10 @@ function buildPageSpecs(
 
 export async function generateArchive(outPath: string, opts: GenerateOptions): Promise<GenerateSummary> {
   const rand = mulberry32(opts.seed);
-
-  // ---- Pass 1: derive the whole (deterministic) dataset -------------------
-  const serviceOf = new Array<string>(opts.rows);
-  const durationOf = new Int32Array(opts.rows);
-  const diagSizeOf = new Int32Array(opts.rows);
-
-  // Row 0 is forced: target service, threshold duration, EMPTY diagnostic,
-  // so an empty-but-readable value can be distinguished from "unreadable".
-  serviceOf[0] = opts.targetService;
-  durationOf[0] = opts.minDurationMs;
-  diagSizeOf[0] = 0;
-
-  // The big diagnostic page covers rows 1 .. bigDiagRows (row 0 lives on its
-  // own anchor page). For small test archives the byte budget is scaled to the
-  // available row count so a single row never absorbs an impossible delta.
-  const bigDiagRows = Math.min(BIG_DIAG_ROWS, opts.rows - 1);
-  const bigPageBudget = Math.round((opts.bigPageBytes * bigDiagRows) / BIG_DIAG_ROWS);
-
-  for (let r = 1; r < opts.rows; r++) {
-    serviceOf[r] = SERVICES[Math.floor(rand() * SERVICES.length)];
-    // ~0.7% of rows are long-running; combined with the 1/8 service share this
-    // yields a few dozen hits for a target-service threshold query.
-    durationOf[r] =
-      rand() < 0.007 ? opts.minDurationMs + Math.floor(rand() * 500) : 1 + Math.floor(rand() * 900);
-    if (r <= bigDiagRows) {
-      diagSizeOf[r] = Math.max(1, Math.floor(bigPageBudget / bigDiagRows));
-    } else {
-      diagSizeOf[r] = 64 + ((r * 37) % 900);
-      if (r % 97 === 0) diagSizeOf[r] = 0; // some empty rows on the tail page
-    }
-  }
-
-  // Reconcile the big page (rows 1..bigDiagRows) to exactly bigPageBudget raw
-  // bytes; equal shares plus a remainder assigned to the final big-page row.
-  const payers = Math.max(1, bigDiagRows);
-  const base = Math.floor(bigPageBudget / payers);
-  let assigned = 0;
-  for (let r = 1; r <= bigDiagRows; r++) {
-    diagSizeOf[r] = base;
-    assigned += base;
-  }
-  const remainder = bigPageBudget - assigned;
-  if (remainder < 0) throw new Error('big page reconciliation produced negative size');
-  diagSizeOf[bigDiagRows] += remainder;
-  let bigRaw = 0;
-  for (let r = 1; r <= bigDiagRows; r++) bigRaw += diagSizeOf[r];
-  if (bigRaw !== bigPageBudget) throw new Error('internal: big page budget mismatch');
-  const tailFirst = bigDiagRows + 1;
-  let smallRaw = 0;
-  for (let r = tailFirst; r < opts.rows; r++) smallRaw += diagSizeOf[r];
+  const ds = deriveDataset(opts);
+  const { serviceOf, durationOf, diagSizeOf, bigDiagRows } = ds;
+  const bigRaw = ds.bigPageRawBytes;
+  const smallRaw = ds.tailRawBytes;
 
   // Small service pages are built fully in memory (names are tiny).
   const servicePayloads = new Map<number, Buffer>();
@@ -235,7 +322,6 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
     await fh.write(Buffer.alloc(HEADER_SIZE, 0), 0, HEADER_SIZE, 0); // header placeholder
 
     const frameHdr = Buffer.alloc(FRAME_HEADER_SIZE);
-    const scratch = Buffer.alloc(SCRATCH_SIZE);
 
     for (const s of order) {
       const pageOffset = offsets.get(s)!;
@@ -260,8 +346,9 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
         await fh.write(frameHdr, 0, FRAME_HEADER_SIZE, Number(pageOffset));
         await fh.write(payload, 0, payloadLen, Number(pageOffset + BigInt(FRAME_HEADER_SIZE)));
       } else {
-        // Diagnostic blob page. The 224 MiB page is streamed from scratch-sized
-        // pieces; only one row's blob is materialized at a time.
+        // Diagnostic blob page. The big page is streamed chunk by chunk; only
+        // one chunk of one row's blob is materialized at a time, so the
+        // generator never holds the whole 224 MiB page.
         const n = s.rowCount;
         const tableBytes = 4 * (n + 1);
         const table = Buffer.allocUnsafe(tableBytes);
@@ -282,17 +369,12 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
         writePos += BigInt(tableBytes);
 
         for (let i = 0; i < n; i++) {
-          const size = diagSizeOf[s.firstRow + i];
-          let remaining = size;
-          let written = 0;
-          while (remaining > 0) {
-            const take = Math.min(remaining, SCRATCH_SIZE);
-            fillDiag(scratch, take, s.firstRow + i, size, opts.seed, written);
-            crc = crc32Update(crc, scratch.subarray(0, take));
-            await fh.write(scratch, 0, take, Number(writePos));
-            writePos += BigInt(take);
-            remaining -= take;
-            written += take;
+          const rowNo = s.firstRow + i;
+          const size = diagSizeOf[rowNo];
+          for (const piece of diagChunks(rowNo, size, opts.seed)) {
+            crc = crc32Update(crc, piece);
+            await fh.write(piece, 0, piece.length, Number(writePos));
+            writePos += BigInt(piece.length);
           }
         }
         // Rewrite frame header now that the CRC is known.
@@ -341,11 +423,17 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
       file: outPath,
       bytes: totalBytes,
       pages: entries.length,
-      bigDiagPage: { firstRow: 1, rowCount: bigDiagRows, rawBytes: bigRaw },
+      bigDiagPage: {
+        firstRow: 1,
+        rowCount: bigDiagRows,
+        rawBytes: ds.bigPageRawBytes,
+        bigRow: ds.bigHitRow,
+        bigRowBytes: ds.bigHitRawBytes,
+      },
       smallDiagPage: {
-        firstRow: tailFirst,
-        rowCount: opts.rows - tailFirst,
-        rawBytes: smallRaw,
+        firstRow: ds.tailFirstRow,
+        rowCount: opts.rows - ds.tailFirstRow,
+        rawBytes: ds.tailRawBytes,
       },
     };
     return summary;

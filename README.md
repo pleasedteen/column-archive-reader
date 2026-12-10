@@ -6,22 +6,33 @@
 - 语言/运行时：TypeScript + Node.js（仅用 Node 内置模块，`npm install` 只装编译期类型）
 - 归档：三列（服务名 / 耗时毫秒 / 诊断字节），各列独立分页，页在文件中乱序排列
 - 每页独立 CRC-32 校验；单页损坏只使该页覆盖的列段不可用，其它列与后续完好页照常使用
-- 有界内存：224 MiB 的大诊断页按 1 MiB 块流式读取并增量校验，单查询进程峰值 RSS < 80 MiB
-- 一条命令完成“生成 → 完好轮查询 → 损坏轮查询 → 逐行核对 → RSS/时限断言”的对照回放
+- 有界内存：224 MiB 的大诊断页按 1 MiB 块流式读取并增量校验，单查询进程峰值 RSS < 160 MiB
+- 超大诊断（一条命中行独占约 192 MiB）不驻留内存：查询只返回该值的文件区间，
+  HTTP 响应按块从磁盘 base64 编码并流式写出，客户端仍收到完整 JSON 与全部原始字节
+- 一条命令完成“生成 → 完好轮 HTTP 查询 → 尾部损坏轮 HTTP 查询 → 流式逐行核对 → RSS/时限断言”的对照回放
 
 ## 快速开始
 
 ```bash
 npm install          # 仅安装 typescript / @types/node（编译期）
 npm run build        # tsc 编译到 dist/
-npm test             # 小归档上的功能/损坏/边界/零字节自测（20 个断言）
+npm test             # 小归档上的功能/损坏/边界/零字节/流式大值自测（34 个断言）
 
 # 一条命令的对照回放（默认 6.6 万行、224 MiB 诊断大页、门限 1300ms、服务 billing）
 npm run replay -- --data-dir ./lcar-data
 ```
 
-回放输出两轮的逐行核对表（按原始行号、每行一次）、各自峰值 RSS 与总耗时，并在任一轮
-峰值 RSS 超过 160 MiB 或总时长超过 80 s 时以非零码退出。
+回放两轮，每轮都由**全新的短生命周期 HTTP 服务进程**响应同一个查询，客户端以流式方式
+读回响应并逐字节核对：
+
+- **完好轮（A）**：192 MiB 的超大诊断完整返回——客户端收到完整的 JSON 文本与全部原始
+  字节（base64 解码后与生成器的确定性内容逐字节一致）。
+- **尾部损坏轮（B）**：只翻转大诊断页**最后一条**记录的值区字节。该页 CRC 失败，因此同页
+  所有命中行（含超大诊断那条）只返回“不可读”；第 0 行的零字节诊断与后续页的诊断照常
+  可读、内容不变。
+
+两轮各自的峰值 RSS（服务进程自读的 `VmHWM` 与回放轮询的 `VmRSS` 取较大值）均须 ≤ 160 MiB，
+总时长须 ≤ 80 s，否则以非零码退出。
 
 单独使用各组件：
 
@@ -29,13 +40,13 @@ npm run replay -- --data-dir ./lcar-data
 # 归档生成器（行数、大页 MiB 可选）
 node dist/generator.js ./lcar-data/a.lcar [rows=66000] [bigPageMiB=224]
 
-# 一次性查询（独立短生命周期进程，stderr 打印 peakRssKiB）
+# 一次性查询（独立短生命周期进程，stderr 打印 peakRssKiB；超大诊断按块流式写出）
 node dist/query-cli.js --archive ./lcar-data/a.lcar --service billing --min-duration-ms 1300
 
-# 制造一份损坏副本（可信目录不动，翻转一个服务页 + 大诊断页的值区字节）
-node dist/corrupt.js ./lcar-data/a.lcar ./lcar-data/a-corrupt.lcar
+# 制造损坏副本（可信目录不动）：只翻转大诊断页最后一条记录的值区字节
+node dist/corrupt.js ./lcar-data/a.lcar ./lcar-data/a-corrupt.lcar --tail-only
 
-# 常驻 HTTP 服务
+# 常驻 HTTP 服务（同样流式写出超大诊断）
 node dist/server.js --archive ./lcar-data/a.lcar --port 8080
 curl "http://127.0.0.1:8080/query?service=billing&minDurationMs=1300"
 ```
@@ -57,6 +68,16 @@ curl "http://127.0.0.1:8080/query?service=billing&minDurationMs=1300"
 页内出现以下任一情况，该页覆盖的**整段列值**均判为不可用，但同一次查询继续使用其它列
 和后续完好页：值截断、blob 偏移表与目录页界不符、偏移非单调/越界、CRC-32 校验失败。
 最终结果按原始行号排序，每行只出现一次。
+
+### 超大诊断的输出形式
+
+查询内部对不超过 4 MiB 的诊断值保留原始字节；更大的值只在结果里保留其**文件区间**，
+序列化时按块从归档流式读取并 base64 编码，因此 192 MiB 的值从不需要整块驻留内存。
+两种输出都等于同一条 JSON：
+
+- 一次性查询进程与 HTTP 响应：逐块写出，客户端收到的仍是完整 JSON，`dataBase64` 包含
+  全部原始字节（与生成器的确定性内容逐字节一致）。
+- `resultToJson()`（用于小值/调试）：大值以 `range` 形式呈现，不展开字节。
 
 ## 归档格式 LCAR v1（公开规范）
 
@@ -129,7 +150,8 @@ CRC-32 采用 ISO 3309 / ITU-T V.42 多项式（与 zlib/gzip 相同），通过
 ## HTTP 接口
 
 - `GET /health` → `{"ok":true}`
-- `GET /query?service=<名称>&minDurationMs=<整数>` → 与一次性查询相同结构的 JSON：
+- `GET /query?service=<名称>&minDurationMs=<整数>` → 与一次性查询相同结构的 JSON
+  （超大诊断同样逐块流式写出，响应体是完整 JSON）：
 
 ```json
 {
@@ -141,20 +163,25 @@ CRC-32 采用 ISO 3309 / ITU-T V.42 多项式（与 zlib/gzip 相同），通过
     { "row": 0, "class": "hit", "serviceName": "billing", "durationMs": 1300,
       "diag": { "readable": true, "dataBase64": "" } }
   ],
-  "poisonedPages": [
-    { "columnId": 2, "firstRow": 1, "rowCount": 60000, "reason": "page CRC-32 mismatch" }
-  ]
+  "poisonedPages": []
 }
 ```
+
+尾部损坏轮中，大诊断页的 `poisonedPages` 为
+`{ "columnId": 2, "firstRow": 1, "rowCount": 60000, "reason": "page CRC-32 mismatch" }`，
+同页命中行的 `diag` 为 `{"readable":false}`。
 
 ## 内存与时序设计要点
 
 - 只整读 64 字节文件头与很小的目录；数据页一律按块流式处理。
 - blob 页先读偏移表做边界/单调性校验，再按“本次查询实际需要的行”稀疏提取，
   其余窗口仅参与 CRC 不累加内容；诊断字节只为最终返回的行保留。
+- 超过内联阈值的诊断值不复制字节，只在页 CRC 通过后登记文件区间；序列化阶段再用一个
+  256 KiB 复用缓冲逐块读出、base64 编码并写出，写端严格处理背压。
 - 复用单个 1 MiB 块缓冲；服务名/耗时页本身很小，整页读取仍远低于预算。
-- 对照回放的每个查询都在**全新的短生命周期 Node 进程**中运行，峰值 RSS 同时用进程
-  自身读取的 `/proc/self/status: VmHWM` 与父进程轮询的 `VmRSS` 两路度量取较大值。
+- 对照回放的每一轮都是**全新的短生命周期 HTTP 服务进程**，峰值 RSS 同时用进程
+  自身读取的 `/proc/<pid>/status: VmHWM` 与回放轮询的 `VmRSS` 两路度量取较大值；
+  回放客户端不缓存响应体，而是把字节流直接交给流式校验器逐块比对。
 
 ## 目录结构
 
@@ -163,10 +190,11 @@ src/
   format.ts     LCAR v1 二进制布局、编解码与校验常量
   crc.ts        增量 CRC-32（zlib.crc32 封装）
   reader.ts     有界内存读取器与 hit/review/skip 查询语义
-  generator.ts  确定性归档生成器（乱序页、独立分页、224 MiB 流式大页）
-  corrupt.ts    损坏副本构造（目录不动，定向翻转值区字节）
-  query-cli.ts  一次性查询进程（JSON 到 stdout，峰值 RSS 到 stderr）
-  server.ts     常驻 HTTP 服务
+  generator.ts  确定性归档生成器（乱序页、独立分页、224 MiB 流式大页、192 MiB 超大行）
+  corrupt.ts    损坏副本构造（目录不动，定向翻转大诊断页尾部值字节）
+  query-cli.ts  一次性查询进程（流式 JSON 到 stdout，峰值 RSS 到 stderr）
+  server.ts     常驻 HTTP 服务（流式写出超大诊断）
+  validate.ts   响应流式校验器（不解析 256 MiB JSON，逐块比对原始字节）
   replay.ts     一条命令的对照回放与断言
-  selftest.ts   小归档正确性/损坏/边界/零字节自测
+  selftest.ts   小归档正确性/损坏/边界/零字节/流式大值自测
 ```

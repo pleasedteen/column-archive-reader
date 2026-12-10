@@ -25,6 +25,13 @@ import {
 } from './format';
 import { crc32Buffer } from './crc';
 import { ArchiveReader } from './reader';
+import { writeResultJson } from './query-cli';
+
+async function collect(gen: AsyncGenerator<Buffer>): Promise<Buffer[]> {
+  const out: Buffer[] = [];
+  for await (const chunk of gen) out.push(Buffer.from(chunk));
+  return out;
+}
 
 interface TinyColumn {
   columnId: number;
@@ -315,6 +322,68 @@ async function main(): Promise<void> {
       assert(byRow.get(1)!.diag.bytes.equals(Buffer.from('tiny')), 'small blob before big blob intact');
       assert(byRow.get(3)!.diag.bytes.equals(Buffer.from([1, 2, 3])), 'small blob after big blob intact');
       assert(q.poisonedPages.length === 0, 'large intact page has no faults');
+    }
+
+    // ---- 8. ranges beyond the inline threshold + streamed JSON form --------
+    {
+      const N = 3;
+      // 5 MiB row is above MAX_INLINE_VALUE, so it must come back as a range
+      // whose streamed bytes equal the original; the 2-byte row stays inline.
+      const beyond = Buffer.allocUnsafe(5 * 1024 * 1024 + 11);
+      for (let i = 0; i < beyond.length; i++) beyond[i] = (i * 131 + 17) & 0xff;
+      const f8 = path.join(dir, 'beyond.lcar');
+      const values = [beyond, Buffer.from([7, 8]), Buffer.alloc(0)];
+      await writeTinyArchive(f8, N, [
+        { columnId: COLUMN_SERVICE, codec: CODEC_BLOB_TABLE, firstRow: 0, values: [Buffer.from('svcA'), Buffer.from('svcA'), Buffer.from('svcA')] },
+        { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [100n, 100n, 100n] },
+        { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values },
+      ]);
+      const r = await ArchiveReader.open(f8);
+      const q = await r.query('svcA', 100);
+      const byRow = new Map(q.rows.map((x) => [x.row, x]));
+      assert(!!byRow.get(0)!.diag.range, 'value above inline threshold is a range, not resident bytes');
+      const streamed = Buffer.concat(await collect(r.streamRange(byRow.get(0)!.diag.range!.offset, byRow.get(0)!.diag.range!.length)));
+      assert(streamed.equals(beyond), 'streamed range bytes equal the original diagnostic');
+      assert(byRow.get(1)!.diag.bytes.equals(Buffer.from([7, 8])), 'small value stays inline');
+      assert(byRow.get(2)!.diag.readable && byRow.get(2)!.diag.bytes.length === 0, 'zero value stays readable empty');
+      await r.close();
+    }
+
+    // ---- 9. serialized JSON is byte-identical to plain JSON.stringify ------
+    {
+      const r = await ArchiveReader.open(f1);
+      const q = await r.query('svcA', 100);
+      let text = '';
+      await writeResultJson(r, q, (t) => {
+        text += t;
+        return Promise.resolve();
+      });
+      await r.close();
+      const plain = JSON.stringify(q, (_k, v) => {
+        if (v && typeof v === 'object' && 'bytes' in v && 'readable' in v) {
+          const d = v as { bytes: Buffer; readable: boolean };
+          return d.readable ? { readable: true, dataBase64: d.bytes.toString('base64') } : { readable: false };
+        }
+        return v;
+      });
+      assert(text === plain, 'streamed JSON matches plain JSON.stringify of the same result');
+      assert(JSON.parse(text).rows.length === 4, 'streamed JSON parses and keeps all rows');
+    }
+
+    // ---- 10. oversized value streams through the JSON writer --------------
+    {
+      const r = await ArchiveReader.open(path.join(dir, 'beyond.lcar'));
+      const q = await r.query('svcA', 100);
+      const chunks: string[] = [];
+      await writeResultJson(r, q, (t) => {
+        chunks.push(t);
+        return Promise.resolve();
+      });
+      await r.close();
+      const parsed = JSON.parse(chunks.join('')) as { rows: { row: number; diag: { dataBase64?: string } }[] };
+      const decoded = Buffer.from(parsed.rows[0].diag.dataBase64!, 'base64');
+      assert(decoded.length === 5 * 1024 * 1024 + 11, 'streamed base64 has the full oversized value');
+      assert(parsed.rows[0].diag.dataBase64!.length % 4 === 0, 'streamed base64 stays 4-char aligned');
     }
 
     console.log(`selftest: ${passed} assertions passed`);
