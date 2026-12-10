@@ -5,7 +5,7 @@
  * guarantee independently measurable.
  */
 import { readFileSync } from 'node:fs';
-import { ArchiveReader, type QueryResult } from './reader';
+import { ArchiveReader, type JsonChunkSink, type QueryResult } from './reader';
 
 export interface CliParams {
   archive: string;
@@ -59,12 +59,32 @@ export function currentRssKiB(): number {
   return Number(m[1]);
 }
 
+/**
+ * JSON chunk sink backed by stdout. Each write is awaited so a slow pipe or
+ * file applies backpressure all the way back to the streaming blob reader;
+ * this is what keeps a 224 MiB diagnostic response from ever being assembled
+ * in memory.
+ */
+export function stdoutJsonSink(stream: NodeJS.WritableStream = process.stdout): JsonChunkSink {
+  return (chunk: string) =>
+    new Promise<void>((resolve, reject) => {
+      stream.write(chunk, (err?: Error | null) => {
+        if (err) reject(err);
+        else resolve();
+      });
+    });
+}
+
 async function main(): Promise<void> {
   const params = parseArgs(process.argv);
   const reader = await ArchiveReader.open(params.archive);
   try {
-    const result = await reader.query(params.service, params.minDurationMs);
-    process.stdout.write(resultToJson(result) + '\n');
+    // Stream the exact same JSON document as resultToJson(reader.query(...)),
+    // but with bounded memory even when one diagnostic is hundreds of MiB.
+    await reader.queryJsonStream(params.service, params.minDurationMs, stdoutJsonSink());
+    await new Promise<void>((resolve, reject) => {
+      process.stdout.write('\n', (err) => (err ? reject(err) : resolve()));
+    });
     process.stderr.write(`peakRssKiB=${currentRssKiB()}\n`);
   } finally {
     await reader.close();

@@ -2,7 +2,7 @@
  * Self-contained correctness tests on small hand-built archives.
  * Run: npm test (after build).
  */
-import { mkdir, rm, open } from 'node:fs/promises';
+import { mkdir, rm, open, copyFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -25,6 +25,7 @@ import {
 } from './format';
 import { crc32Buffer } from './crc';
 import { ArchiveReader } from './reader';
+import { resultToJson } from './query-cli';
 
 interface TinyColumn {
   columnId: number;
@@ -124,6 +125,46 @@ async function flipByte(file: string, offset: bigint): Promise<void> {
   } finally {
     await fh.close();
   }
+}
+
+/** Copy a byte range (a whole page frame) from one file into another. */
+async function copyFrameRange(
+  srcFile: string,
+  dstFile: string,
+  srcOffset: bigint,
+  dstOffset: bigint,
+  length: bigint,
+): Promise<void> {
+  const src = await open(srcFile, 'r');
+  const dst = await open(dstFile, 'r+');
+  try {
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    const total = Number(length);
+    let pos = 0;
+    while (pos < total) {
+      const want = Math.min(buf.length, total - pos);
+      const rr = await src.read(buf, 0, want, srcOffset + BigInt(pos));
+      if (rr.bytesRead !== want) throw new Error('short frame range read');
+      await dst.write(buf, 0, want, Number(dstOffset) + pos);
+      pos += want;
+    }
+  } finally {
+    await src.close();
+    await dst.close();
+  }
+}
+
+/** Collect queryJsonStream chunks into one string. */
+async function streamJson(
+  reader: ArchiveReader,
+  service: string,
+  minDurationMs: number,
+): Promise<string> {
+  let out = '';
+  await reader.queryJsonStream(service, minDurationMs, (chunk) => {
+    out += chunk;
+  });
+  return out;
 }
 
 let passed = 0;
@@ -237,12 +278,19 @@ async function main(): Promise<void> {
     {
       const r = await ArchiveReader.open(f3);
       const q = await r.query('svcA', 100);
+      const reviewStream = await streamJson(r, 'svcA', 100);
       await r.close();
       const byRow = new Map(q.rows.map((x) => [x.row, x]));
       assert(byRow.has(0) && byRow.get(0)!.class === 'review', 'row0 service unreadable -> review');
       assert(byRow.has(1) && byRow.get(1)!.class === 'review', 'row1 cannot be proven different -> review');
       assert(!byRow.has(2), 'row2 provably below threshold -> skipped');
       assert(byRow.get(0)!.diag.readable, 'diag column unaffected');
+      // The streaming HTTP/CLI path must serialize the same review document,
+      // including null serviceName on the poisoned service segment.
+      assert(reviewStream === resultToJson(q), 'streamed JSON identical for review rows with poisoned service page');
+      const reviewParsed = JSON.parse(reviewStream) as { rows: { class: string; serviceName: string | null }[] };
+      assert(reviewParsed.rows.length === 2 && reviewParsed.rows.every((x) => x.class === 'review'), 'stream keeps review classification');
+      assert(reviewParsed.rows.every((x) => x.serviceName === null), 'review rows carry null serviceName when service page unreadable');
     }
 
     // ---- 4. boundary mismatch poisons only that page -----------------------
@@ -315,6 +363,91 @@ async function main(): Promise<void> {
       assert(byRow.get(1)!.diag.bytes.equals(Buffer.from('tiny')), 'small blob before big blob intact');
       assert(byRow.get(3)!.diag.bytes.equals(Buffer.from([1, 2, 3])), 'small blob after big blob intact');
       assert(q.poisonedPages.length === 0, 'large intact page has no faults');
+    }
+
+    // ---- 8. equal-length SELF-CONSISTENT old page replacement -------------
+    // The replacement frame is a complete valid page from another archive:
+    // its frame CRC matches its own (old) payload, so the page's internal
+    // validation passes. Only the trusted catalog still records the original
+    // page CRC. The reader must anchor on the catalog and poison the segment.
+    const f8a = path.join(dir, 'replace-new.lcar');
+    const f8old = path.join(dir, 'replace-old.lcar');
+    const f8rep = path.join(dir, 'replace-replaced.lcar');
+    const repValuesNew = [Buffer.from('new-a'), Buffer.from('new-bb')];
+    const repValuesOld = [Buffer.from('OLD-A'), Buffer.from('OLD-BB')]; // same lengths
+    await writeTinyArchive(f8a, 2, [
+      { columnId: COLUMN_SERVICE, codec: CODEC_BLOB_TABLE, firstRow: 0, values: [Buffer.from('svcA'), Buffer.from('svcA')] },
+      { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [200n, 200n] },
+      { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values: repValuesNew },
+    ]);
+    await writeTinyArchive(f8old, 2, [
+      { columnId: COLUMN_SERVICE, codec: CODEC_BLOB_TABLE, firstRow: 0, values: [Buffer.from('svcA'), Buffer.from('svcA')] },
+      { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [200n, 200n] },
+      { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values: repValuesOld },
+    ]);
+    await copyFile(f8a, f8rep);
+    {
+      const ra = await ArchiveReader.open(f8a);
+      const ro = await ArchiveReader.open(f8old);
+      const ca = await ra.loadCatalog();
+      const co = await ro.loadCatalog();
+      await ra.close();
+      await ro.close();
+      const da = ca.segments[COLUMN_DIAG][0].entry;
+      const dobj = co.segments[COLUMN_DIAG][0].entry;
+      assert(dobj.pageLength === da.pageLength, 'replacement old page is exactly equal length');
+      assert(dobj.pageCrc32 !== da.pageCrc32, 'old and new diag pages have different catalog CRCs');
+      await copyFrameRange(f8old, f8rep, dobj.pageOffset, da.pageOffset, da.pageLength);
+    }
+    {
+      const r = await ArchiveReader.open(f8rep);
+      const cat = await r.loadCatalog();
+      const diagSeg = cat.segments[COLUMN_DIAG][0];
+      assert(!diagSeg.ok, 'replaced self-consistent frame rejected by catalog CRC anchor');
+      assert(/CRC|catalog|mismatch|disagrees/i.test(diagSeg.faultReason ?? ''), 'fault reason mentions catalog/CRC disagreement: ' + diagSeg.faultReason);
+      const q = await r.query('svcA', 100);
+      await r.close();
+      assert(q.rows.length === 2, 'both rows still returned after diag replacement');
+      assert(q.rows.every((x) => x.class === 'hit'), 'classification from healthy service/duration stays hit');
+      assert(q.rows.every((x) => !x.diag.readable), 'all rows of replaced page marked diag unreadable');
+      assert(q.poisonedPages.length === 1 && q.poisonedPages[0].columnId === COLUMN_DIAG, 'one diag page fault reported');
+      // The old content must never leak through the materialized API.
+      assert(!q.rows.some((x) => x.diag.bytes.includes(Buffer.from('OLD'))), 'old page bytes not returned as original');
+
+      // The streaming JSON interface must emit valid JSON with unreadable rows.
+      const rs = await ArchiveReader.open(f8rep);
+      const json = await streamJson(rs, 'svcA', 100);
+      await rs.close();
+      const parsed = JSON.parse(json) as { rows: { diag: { readable: boolean } }[]; poisonedPages: unknown[] };
+      assert(parsed.rows.length === 2 && parsed.rows.every((x) => !x.diag.readable), 'stream JSON marks replaced rows unreadable');
+      assert(parsed.poisonedPages.length === 1, 'stream JSON carries the poisoned page');
+    }
+
+    // ---- 9. streaming JSON is wire-equivalent to the materialized API ------
+    const f9 = path.join(dir, 'streamjson.lcar');
+    {
+      const N = 5;
+      const big = Buffer.allocUnsafe(2 * 1024 * 1024 + 37);
+      for (let i = 0; i < big.length; i++) big[i] = (i * 13 + 5) & 0xff;
+      const diagValues = [Buffer.alloc(0), Buffer.from('tiny'), big, Buffer.from([9, 8, 7]), Buffer.alloc(0)];
+      await writeTinyArchive(f9, N, [
+        { columnId: COLUMN_SERVICE, codec: CODEC_BLOB_TABLE, firstRow: 0, values: Array.from({ length: N }, () => Buffer.from('svcA')) },
+        { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: Array.from({ length: N }, () => 100n) },
+        { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values: diagValues },
+      ]);
+      const r = await ArchiveReader.open(f9);
+      const q = await r.query('svcA', 100);
+      const streamed = await streamJson(r, 'svcA', 100);
+      await r.close();
+      assert(streamed === resultToJson(q), 'streamed JSON document is byte-identical to resultToJson(query())');
+      const parsed = JSON.parse(streamed) as {
+        rows: { row: number; diag: { readable: boolean; dataBase64?: string } }[];
+      };
+      const byRow = new Map(parsed.rows.map((x) => [x.row, x]));
+      const gotBig = Buffer.from(byRow.get(2)!.diag.dataBase64!, 'base64');
+      assert(gotBig.equals(big), 'streamed chunked base64 reassembles the 2 MiB+ blob exactly');
+      assert(byRow.get(0)!.diag.readable && byRow.get(0)!.diag.dataBase64 === '', 'streamed zero-byte diag is empty base64');
+      assert(byRow.get(3)!.diag.dataBase64 === Buffer.from([9, 8, 7]).toString('base64'), 'streamed small blob exact');
     }
 
     console.log(`selftest: ${passed} assertions passed`);
