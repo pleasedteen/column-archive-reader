@@ -6,11 +6,12 @@
   "license": "MIT",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node dist/selftest.js",
+    "test": "tsc -p tsconfig.json && node dist/selftest.js",
     "generate": "node dist/generator.js",
     "query": "node dist/query-cli.js",
+    "attachment": "node dist/attachment-cli.js",
     "serve": "node dist/server.js",
-    "replay": "node dist/replay.js"
+    "replay": "tsc -p tsconfig.json && node dist/replay.js"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

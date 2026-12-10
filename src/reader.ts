@@ -1,11 +1,16 @@
 /**
  * Bounded-memory LCAR reader.
  *
- * Memory strategy for the 224 MiB page:
+ * Memory strategy for the 224 MiB page / 192 MiB attachment scenario:
  *  - Only the 64-byte file header and the small catalog are read fully.
  *  - A page is streamed in fixed-size chunks; CRC-32 is updated incrementally.
- *  - For blob pages only the rows the current query needs are copied out,
- *    and only the rows that survive service/duration filtering are kept.
+ *  - For ordinary `/query` diagnostics only the rows that survive
+ *    service/duration filtering are extracted and kept.
+ *  - For ZIP attachment queries (`queryAttachments`) no diagnostic value is
+ *    retained: blob offset tables + ZIP central directories are read at
+ *    positions, named stored members are CRC-checked through a reusable 1 MiB
+ *    buffer, and the 192 MiB member is delivered by the HTTP layer via
+ *    `pipeAttachment` straight from the file.
  *  - A single reusable chunk buffer is shared by every page in a query.
  */
 import { open, type FileHandle } from 'node:fs/promises';
@@ -26,6 +31,13 @@ import {
   type FrameHeader,
 } from './format';
 import { CRC_INIT, crc32Buffer, crc32Update } from './crc';
+import {
+  crc32ZipMember,
+  findZipMember,
+  inspectZip,
+  ZIP_METHOD_STORED,
+  type ZipRandomSource,
+} from './zip';
 
 export interface DiagValue {
   /** Raw diagnostic bytes; always present when readable is true (may be empty). */
@@ -59,11 +71,84 @@ export interface QueryResult {
   poisonedPages: PageFault[];
 }
 
+/**
+ * Per-row status of one named attachment inside the row's ZIP diagnostic:
+ *  - present:   package parsed, member exists and its CRC verified (size>0),
+ *  - empty:     member exists but is zero-length (still readable),
+ *  - missing:   package readable but no member with the requested name,
+ *  - unreadable: LCAR page fault, truncated/corrupt ZIP or bad member CRC;
+ *               the `reason` field carries the detail.
+ */
+export type AttachmentStatus = 'present' | 'empty' | 'missing' | 'unreadable';
+
+export interface AttachmentInfo {
+  status: AttachmentStatus;
+  name: string;
+  /** Member uncompressed size for present/empty (and known structural failures). */
+  size?: number;
+  /** Expected ZIP member CRC-32 (hex-safe number) when the directory parsed. */
+  crc32?: number;
+  reason?: string;
+}
+
+export interface AttachmentRow {
+  row: number;
+  class: RowClass;
+  serviceName: string | null;
+  durationMs: number | null;
+  attachment: AttachmentInfo;
+}
+
+export interface AttachmentQueryResult {
+  service: string;
+  minDurationMs: number;
+  attachment: string;
+  totalRows: number;
+  rows: AttachmentRow[];
+  skippedRows: number;
+  poisonedPages: PageFault[];
+}
+
+/** A resolved, streamable named member of one row's ZIP package. */
+export interface AttachmentTarget {
+  row: number;
+  name: string;
+  status: AttachmentStatus;
+  reason?: string;
+  size: number;
+  crc32: number;
+  /** Absolute archive-file offset of the member data (present only). */
+  dataAbsOffset?: bigint;
+  /** Member data length in bytes (present only; stored => equals size). */
+  dataLength?: number;
+}
+
+/** Thrown when a row is not part of the current service/duration result set. */
+export class AttachmentRowNotInQueryError extends Error {
+  constructor(public readonly row: number) {
+    super(`row ${row} is not in the filtered result set`);
+    this.name = 'AttachmentRowNotInQueryError';
+  }
+}
+
 interface Segment {
   entry: CatalogEntry;
   frame: FrameHeader;
   ok: boolean;
   faultReason?: string;
+}
+
+interface Classification {
+  totalRows: number;
+  segments: Segment[][];
+  poisoned: PageFault[];
+  serviceStatus: Uint8Array; // 0 unknown, 1 match, 2 no-match, 3 unreadable
+  durationStatus: Uint8Array; // 0 unknown, 1 ge threshold, 2 below, 3 unreadable
+  serviceNames: Map<number, string>;
+  durations: Map<number, number>;
+  /** Returned row numbers (hit + review), ascending and unique. */
+  returned: number[];
+  skippedRows: number;
 }
 
 /** Rows we still need from a blob page, kept sorted for the streaming pass. */
@@ -89,6 +174,28 @@ class SortedWanted {
 
 const STREAM_CHUNK = 1 * 1024 * 1024;
 const EMPTY_BUF = Buffer.alloc(0);
+
+/** Positional ZIP source mapping ZIP-relative offsets onto archive bytes. */
+class FileZipSource implements ZipRandomSource {
+  constructor(
+    private readonly fh: FileHandle,
+    private readonly baseOffset: bigint,
+  ) {}
+
+  async readAt(size: number, offset: number): Promise<Buffer> {
+    const buf = Buffer.allocUnsafe(size);
+    const res = await this.fh.read(buf, 0, size, this.baseOffset + BigInt(offset));
+    if (res.bytesRead !== size) {
+      throw new Error(`zip short read at relative offset ${offset}`);
+    }
+    return buf;
+  }
+
+  async readInto(buf: Buffer, offset: number): Promise<number> {
+    const res = await this.fh.read(buf, 0, buf.length, this.baseOffset + BigInt(offset));
+    return res.bytesRead;
+  }
+}
 
 export class ArchiveReader {
   private constructor(private readonly fh: FileHandle) {}
@@ -129,7 +236,8 @@ export class ArchiveReader {
     const entryCount = catBody.readUInt32LE(0);
     if (catBody.length !== catalogBodyLength(entryCount)) {
       throw new Error('catalog length mismatch');
-    }    const entries = decodeCatalogEntries(catBody.subarray(4), entryCount);
+    }
+    const entries = decodeCatalogEntries(catBody.subarray(4), entryCount);
     const fileSize = (await this.fh.stat()).size;
 
     const segments: Segment[][] = [[], [], []];
@@ -264,7 +372,7 @@ export class ArchiveReader {
       }
 
       // Advance windows until the one containing `start` is loaded. Each
-      // ensureWindow call reads and checksums the next chunk exactly once,
+      // ensureWindow call reads and checksumms the next chunk exactly once,
       // so windows skipped between sparse rows still feed the CRC.
       while (!(start >= winStart && start < winStart + winLen)) {
         if (consumed >= valuesLen) throw new Error('internal: window advanced past value region');
@@ -330,7 +438,12 @@ export class ArchiveReader {
     return out;
   }
 
-  async query(service: string, minDurationMs: number): Promise<QueryResult> {
+  /**
+   * Shared service/duration classification used by both the byte-diag query
+   * and the ZIP attachment query. Filtering semantics and row order are exactly
+   * the original hit/review/skip rules.
+   */
+  private async classify(service: string, minDurationMs: number): Promise<Classification> {
     const { totalRows, segments } = await this.loadCatalog();
     const poisoned: PageFault[] = [];
     const addFault = (seg: Segment, reason: string): void => {
@@ -347,8 +460,6 @@ export class ArchiveReader {
     const durationStatus = new Uint8Array(totalRows); // 0 unknown, 1 ge threshold, 2 below, 3 unreadable
     const serviceNames = new Map<number, string>();
     const durations = new Map<number, number>();
-
-    const smallBuf = Buffer.allocUnsafe(STREAM_CHUNK);
 
     // ---- Column 0: service names -------------------------------------------
     for (const seg of segments[COLUMN_SERVICE]) {
@@ -427,18 +538,56 @@ export class ArchiveReader {
       else returned.push(r);
     }
 
+    return {
+      totalRows,
+      segments,
+      poisoned,
+      serviceStatus,
+      durationStatus,
+      serviceNames,
+      durations,
+      returned,
+      skippedRows,
+    };
+  }
+
+  private static dedupePoisoned(poisoned: PageFault[]): PageFault[] {
+    const seen = new Set<string>();
+    return poisoned.filter((p) => {
+      const key = `${p.columnId}:${p.firstRow}:${p.rowCount}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }
+
+  private static rowClass(c: Classification, r: number): RowClass {
+    return c.serviceStatus[r] === 1 && c.durationStatus[r] === 1 ? 'hit' : 'review';
+  }
+
+  async query(service: string, minDurationMs: number): Promise<QueryResult> {
+    const c = await this.classify(service, minDurationMs);
+    const { segments } = c;
+    const poisoned = c.poisoned;
+
     // ---- Column 2: diagnostics, streamed, only returned rows ---------------
-    const rows: QueryRow[] = new Array(returned.length);
-    const diagState = new Uint8Array(totalRows); // 0 unknown, 1 readable, 3 unreadable
+    const rows: QueryRow[] = new Array(c.returned.length);
+    const diagState = new Uint8Array(c.totalRows); // 0 unknown, 1 readable, 3 unreadable
     const diagBytes = new Map<number, Buffer>();
+    const smallBuf = Buffer.allocUnsafe(STREAM_CHUNK);
 
     for (const seg of segments[COLUMN_DIAG]) {
       const base = seg.entry.firstRow;
       const n = seg.frame.rowCount;
       const end = base + n;
-      const wanted = returned.filter((r) => r >= base && r < end);
+      const wanted = c.returned.filter((r) => r >= base && r < end);
       if (!seg.ok) {
-        addFault(seg, seg.faultReason ?? 'catalog validation failed');
+        poisoned.push({
+          columnId: seg.entry.columnId,
+          firstRow: seg.entry.firstRow,
+          rowCount: seg.entry.rowCount,
+          reason: seg.faultReason ?? 'catalog validation failed',
+        });
         for (const r of wanted) diagState[r] = 3;
         continue;
       }
@@ -457,22 +606,27 @@ export class ArchiveReader {
           await this.verifyPageOnly(seg, smallBuf);
         }
       } catch (err) {
-        addFault(seg, (err as Error).message);
+        poisoned.push({
+          columnId: seg.entry.columnId,
+          firstRow: seg.entry.firstRow,
+          rowCount: seg.entry.rowCount,
+          reason: (err as Error).message,
+        });
         for (const r of wanted) diagState[r] = 3;
       }
     }
 
-    returned.sort((a, b) => a - b);
-    for (let k = 0; k < returned.length; k++) {
-      const r = returned[k];
-      const svc = serviceStatus[r];
-      const dur = durationStatus[r];
+    c.returned.sort((a, b) => a - b);
+    for (let k = 0; k < c.returned.length; k++) {
+      const r = c.returned[k];
+      const svc = c.serviceStatus[r];
+      const dur = c.durationStatus[r];
       const cls: RowClass = svc === 1 && dur === 1 ? 'hit' : 'review';
       rows[k] = {
         row: r,
         class: cls,
-        serviceName: svc === 1 || svc === 2 ? (serviceNames.get(r) ?? null) : null,
-        durationMs: dur === 1 || dur === 2 ? (durations.get(r) ?? null) : null,
+        serviceName: svc === 1 || svc === 2 ? (c.serviceNames.get(r) ?? null) : null,
+        durationMs: dur === 1 || dur === 2 ? (c.durations.get(r) ?? null) : null,
         diag:
           diagState[r] === 1
             ? { bytes: diagBytes.get(r) ?? EMPTY_BUF, readable: true }
@@ -480,16 +634,334 @@ export class ArchiveReader {
       };
     }
 
-    // Deduplicate poisoned page reports (same segment can be touched once).
-    const seen = new Set<string>();
-    const poisonedPages = poisoned.filter((p) => {
-      const key = `${p.columnId}:${p.firstRow}:${p.rowCount}`;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
+    return {
+      service,
+      minDurationMs,
+      totalRows: c.totalRows,
+      rows,
+      skippedRows: c.skippedRows,
+      poisonedPages: ArchiveReader.dedupePoisoned(poisoned),
+    };
+  }
+
+  /** Read and validate a BLOB_TABLE offset table for one page. */
+  private async readBlobOffsetTable(seg: Segment): Promise<{
+    offsets: Buffer;
+    offsetsBytes: number;
+    valuesLen: number;
+    valuesBase: bigint;
+  }> {
+    const n = seg.frame.rowCount;
+    const offsetsBytes = 4 * (n + 1);
+    if (offsetsBytes > seg.frame.payloadLen) throw new Error('blob page offset table truncated');
+    const offsets = await this.readAt(offsetsBytes, seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE));
+    const valuesLen = seg.frame.payloadLen - offsetsBytes;
+    let prev = 0;
+    for (let i = 0; i <= n; i++) {
+      const v = offsets.readUInt32LE(i * 4);
+      if (v < prev || v > valuesLen) {
+        throw new Error('blob value boundary exceeds page bounds or offsets not monotonic');
+      }
+      prev = v;
+    }
+    if (prev !== valuesLen) throw new Error('blob offset table end does not match page value boundary');
+    return {
+      offsets,
+      offsetsBytes,
+      valuesLen,
+      valuesBase: seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE + offsetsBytes),
+    };
+  }
+
+  /**
+   * Inspect one row's ZIP package for `name`, verifying the named member's
+   * CRC when present. Every structural failure is returned as
+   * `unreadable` for exactly this row; callers never let one row's package
+   * damage escape into other rows.
+   */
+  private async inspectNamedAttachment(
+    zipBaseAbs: bigint,
+    zipLen: number,
+    name: string,
+    chunk: Buffer,
+  ): Promise<AttachmentInfo> {
+    if (zipLen === 0) {
+      // The diagnostic is a readable zero-byte blob (the row-0 anchor): it
+      // contains no ZIP entries, so every attachment name is simply missing.
+      return { status: 'missing', name };
+    }
+    const source: ZipRandomSource = new FileZipSource(this.fh, zipBaseAbs);
+    let insp;
+    try {
+      insp = await inspectZip(source, zipLen);
+    } catch (err) {
+      return { status: 'unreadable', name, reason: (err as Error).message };
+    }
+    const member = findZipMember(insp, name);
+    if (!member) return { status: 'missing', name };
+    if (member.encrypted || member.method !== ZIP_METHOD_STORED) {
+      return {
+        status: 'unreadable',
+        name,
+        size: member.size,
+        crc32: member.crc32,
+        reason: `attachment ${name} is encrypted or uses unsupported compression method ${member.method}`,
+      };
+    }
+    if (member.size === 0) {
+      return { status: 'empty', name, size: 0, crc32: member.crc32 };
+    }
+    try {
+      const actual = await crc32ZipMember(source, member, chunk);
+      if (actual !== member.crc32) {
+        return {
+          status: 'unreadable',
+          name,
+          size: member.size,
+          crc32: member.crc32,
+          reason: `attachment member CRC-32 mismatch for ${name}: expected ${(member.crc32 >>> 0).toString(16)} got ${actual.toString(16)}`,
+        };
+      }
+    } catch (err) {
+      return {
+        status: 'unreadable',
+        name,
+        size: member.size,
+        crc32: member.crc32,
+        reason: (err as Error).message,
+      };
+    }
+    return { status: 'present', name, size: member.size, crc32: member.crc32 >>> 0 };
+  }
+
+  /**
+   * Attachment-aware query: the same service/duration filtering and row order
+   * as `query`, but each returned row is annotated with the named attachment's
+   * per-row status. Diagnostic/ZIP bytes are never retained.
+   */
+  async queryAttachments(
+    service: string,
+    minDurationMs: number,
+    name: string,
+  ): Promise<AttachmentQueryResult> {
+    const c = await this.classify(service, minDurationMs);
+    const poisoned = c.poisoned;
+    const attachmentByRow = new Map<number, AttachmentInfo>();
+    const chunk = Buffer.allocUnsafe(STREAM_CHUNK);
+
+    for (const seg of c.segments[COLUMN_DIAG]) {
+      const base = seg.entry.firstRow;
+      const n = seg.frame.rowCount;
+      const end = base + n;
+      const wanted = c.returned.filter((r) => r >= base && r < end);
+
+      if (!seg.ok) {
+        poisoned.push({
+          columnId: seg.entry.columnId,
+          firstRow: seg.entry.firstRow,
+          rowCount: seg.entry.rowCount,
+          reason: seg.faultReason ?? 'catalog validation failed',
+        });
+        const reason = seg.faultReason ?? 'catalog validation failed';
+        for (const r of wanted) {
+          attachmentByRow.set(r, { status: 'unreadable', name, reason });
+        }
+        continue;
+      }
+
+      try {
+        if (seg.frame.codec !== CODEC_BLOB_TABLE) throw new Error('diag page has wrong codec');
+        if (wanted.length === 0) {
+          await this.verifyPageOnly(seg, chunk);
+          continue;
+        }
+        const table = await this.readBlobOffsetTable(seg);
+        // Authenticate the whole LCAR page payload before trusting any ZIP in
+        // it: a bad page denies bytes to every covered row (page isolation).
+        await this.verifyPageOnly(seg, chunk);
+
+        for (const r of wanted) {
+          const local = r - base;
+          const zipStartRel = table.offsets.readUInt32LE(local * 4);
+          const zipEndRel = table.offsets.readUInt32LE((local + 1) * 4);
+          const zipBaseAbs = table.valuesBase + BigInt(zipStartRel);
+          const zipLen = zipEndRel - zipStartRel;
+          // Per-row ZIP damage is contained inside inspectNamedAttachment.
+          attachmentByRow.set(
+            r,
+            await this.inspectNamedAttachment(zipBaseAbs, zipLen, name, chunk),
+          );
+        }
+      } catch (err) {
+        const reason = (err as Error).message;
+        poisoned.push({
+          columnId: seg.entry.columnId,
+          firstRow: seg.entry.firstRow,
+          rowCount: seg.entry.rowCount,
+          reason,
+        });
+        for (const r of wanted) {
+          if (!attachmentByRow.has(r)) {
+            attachmentByRow.set(r, { status: 'unreadable', name, reason });
+          }
+        }
+      }
+    }
+
+    c.returned.sort((a, b) => a - b);
+    const rows: AttachmentRow[] = c.returned.map((r) => {
+      const svc = c.serviceStatus[r];
+      const dur = c.durationStatus[r];
+      return {
+        row: r,
+        class: ArchiveReader.rowClass(c, r),
+        serviceName: svc === 1 || svc === 2 ? (c.serviceNames.get(r) ?? null) : null,
+        durationMs: dur === 1 || dur === 2 ? (c.durations.get(r) ?? null) : null,
+        attachment:
+          attachmentByRow.get(r) ?? {
+            status: 'unreadable',
+            name,
+            reason: 'diagnostic row was not scanned',
+          },
+      };
     });
 
-    return { service, minDurationMs, totalRows, rows, skippedRows, poisonedPages };
+    return {
+      service,
+      minDurationMs,
+      attachment: name,
+      totalRows: c.totalRows,
+      rows,
+      skippedRows: c.skippedRows,
+      poisonedPages: ArchiveReader.dedupePoisoned(poisoned),
+    };
+  }
+
+  /**
+   * Resolve one row's named attachment for byte delivery. When the filter
+   * parameters are supplied the row must be in the filtered result set (same
+   * semantics as `/query`); the direct variant skips that membership check.
+   * The returned `present` target has already had its member CRC verified.
+   */
+  async resolveAttachment(
+    service: string,
+    minDurationMs: number,
+    row: number,
+    name: string,
+  ): Promise<AttachmentTarget> {
+    const c = await this.classify(service, minDurationMs);
+    if (!c.returned.includes(row)) throw new AttachmentRowNotInQueryError(row);
+    return this.resolveRowAttachment(c.segments[COLUMN_DIAG], row, name);
+  }
+
+  async resolveAttachmentByRow(row: number, name: string): Promise<AttachmentTarget> {
+    const { segments } = await this.loadCatalog();
+    return this.resolveRowAttachment(segments[COLUMN_DIAG], row, name);
+  }
+
+  private async resolveRowAttachment(
+    diagSegments: Segment[],
+    row: number,
+    name: string,
+  ): Promise<AttachmentTarget> {
+    const seg = diagSegments.find((s) => s.entry.firstRow <= row && row < s.entry.firstRow + s.frame.rowCount);
+    if (!seg) {
+      return { row, name, status: 'unreadable', size: 0, crc32: 0, reason: 'no diagnostic page covers this row' };
+    }
+    const chunk = Buffer.allocUnsafe(STREAM_CHUNK);
+    if (!seg.ok) {
+      return {
+        row,
+        name,
+        status: 'unreadable',
+        size: 0,
+        crc32: 0,
+        reason: seg.faultReason ?? 'catalog validation failed',
+      };
+    }
+    try {
+      if (seg.frame.codec !== CODEC_BLOB_TABLE) throw new Error('diag page has wrong codec');
+      const table = await this.readBlobOffsetTable(seg);
+      await this.verifyPageOnly(seg, chunk);
+      const local = row - seg.entry.firstRow;
+      const zipStartRel = table.offsets.readUInt32LE(local * 4);
+      const zipEndRel = table.offsets.readUInt32LE((local + 1) * 4);
+      const zipBaseAbs = table.valuesBase + BigInt(zipStartRel);
+      const zipLen = zipEndRel - zipStartRel;
+      if (zipLen === 0) {
+        return { row, name, status: 'missing', size: 0, crc32: 0 };
+      }
+      const source = new FileZipSource(this.fh, zipBaseAbs);
+      const insp = await inspectZip(source, zipLen);
+      const member = findZipMember(insp, name);
+      if (!member) return { row, name, status: 'missing', size: 0, crc32: 0 };
+      if (member.encrypted || member.method !== ZIP_METHOD_STORED) {
+        return {
+          row,
+          name,
+          status: 'unreadable',
+          size: member.size,
+          crc32: member.crc32 >>> 0,
+          reason: `attachment is encrypted or uses unsupported compression method ${member.method}`,
+        };
+      }
+      if (member.size === 0) {
+        return { row, name, status: 'empty', size: 0, crc32: member.crc32 >>> 0 };
+      }
+      const actualCrc = await crc32ZipMember(source, member, chunk);
+      if (actualCrc !== (member.crc32 >>> 0)) {
+        return {
+          row,
+          name,
+          status: 'unreadable',
+          size: member.size,
+          crc32: member.crc32 >>> 0,
+          reason: `attachment member CRC-32 mismatch for ${name}`,
+        };
+      }
+      return {
+        row,
+        name,
+        status: 'present',
+        size: member.size,
+        crc32: member.crc32 >>> 0,
+        dataAbsOffset: zipBaseAbs + BigInt(member.dataStart),
+        dataLength: member.size,
+      };
+    } catch (err) {
+      return { row, name, status: 'unreadable', size: 0, crc32: 0, reason: (err as Error).message };
+    }
+  }
+
+  /**
+   * Stream a resolved `present` member's bytes through `write`, one reusable
+   * 1 MiB chunk at a time. The caller supplies backpressure (HTTP drain / file
+   * write completion). The member CRC was already verified by resolution; this
+   * pass only moves bytes and stays bounded in memory.
+   */
+  async pipeAttachment(
+    target: AttachmentTarget,
+    chunk: Buffer,
+    write: (buf: Buffer) => Promise<void> | void,
+  ): Promise<number> {
+    if (target.status !== 'present' || target.dataAbsOffset === undefined || target.dataLength === undefined) {
+      throw new Error(`attachment ${target.name} is not streamable (status=${target.status})`);
+    }
+    let remaining = target.dataLength;
+    let pos = target.dataAbsOffset;
+    let total = 0;
+    while (remaining > 0) {
+      const want = Math.min(chunk.length, remaining);
+      const res = await this.fh.read(chunk, 0, want, pos);
+      if (res.bytesRead !== want) throw new Error('attachment data truncated while streaming');
+      await write(chunk.subarray(0, res.bytesRead));
+      const got = res.bytesRead;
+      remaining -= got;
+      pos += BigInt(got);
+      total += got;
+    }
+    if (total !== target.size) throw new Error('attachment stream length mismatch');
+    return total;
   }
 
   /** Checksum an unneeded page without retaining any of its bytes. */

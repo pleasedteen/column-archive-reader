@@ -24,7 +24,8 @@ import {
   type CatalogEntry,
 } from './format';
 import { crc32Buffer } from './crc';
-import { ArchiveReader } from './reader';
+import { ArchiveReader, AttachmentRowNotInQueryError } from './reader';
+import { buildStoredZip } from './zip';
 
 interface TinyColumn {
   columnId: number;
@@ -315,6 +316,98 @@ async function main(): Promise<void> {
       assert(byRow.get(1)!.diag.bytes.equals(Buffer.from('tiny')), 'small blob before big blob intact');
       assert(byRow.get(3)!.diag.bytes.equals(Buffer.from([1, 2, 3])), 'small blob after big blob intact');
       assert(q.poisonedPages.length === 0, 'large intact page has no faults');
+    }
+
+    // ---- 8. ZIP attachment statuses: present/empty/missing + per-row damage
+    const f8 = path.join(dir, 'zipatt.lcar');
+    {
+      const traceOk = Buffer.from('trace-content-0123456789');
+      const zipRow0 = buildStoredZip([
+        { name: 'a.txt', data: Buffer.from('hello-a') },
+        { name: 'empty.bin', data: Buffer.alloc(0) },
+      ]).buffer;
+      const zipRow1 = buildStoredZip([{ name: 'trace.bin', data: traceOk }]).buffer;
+      const truncBuilt = buildStoredZip([
+        { name: 'trace.bin', data: Buffer.alloc(300, 0x5a) },
+        { name: 'meta.json', data: Buffer.from('{}') },
+      ]);
+      const truncZip = Buffer.from(truncBuilt.buffer.subarray(0, truncBuilt.buffer.length - 120));
+      const corruptBuilt = buildStoredZip([{ name: 'trace.bin', data: Buffer.from('clean-content') }]);
+      corruptBuilt.buffer[corruptBuilt.members[0].dataStart + 3] ^= 0xff;
+
+      await writeTinyArchive(f8, 4, [
+        {
+          columnId: COLUMN_SERVICE,
+          codec: CODEC_BLOB_TABLE,
+          firstRow: 0,
+          values: [Buffer.from('svcA'), Buffer.from('svcA'), Buffer.from('svcA'), Buffer.from('svcA')],
+        },
+        { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [100n, 100n, 100n, 100n] },
+        {
+          columnId: COLUMN_DIAG,
+          codec: CODEC_BLOB_TABLE,
+          firstRow: 0,
+          values: [zipRow0, zipRow1, truncZip, corruptBuilt.buffer],
+        },
+      ]);
+
+      const r = await ArchiveReader.open(f8);
+      const q = await r.queryAttachments('svcA', 100, 'trace.bin');
+      const qEmpty = await r.queryAttachments('svcA', 100, 'empty.bin');
+      await r.close();
+      const byRow = new Map(q.rows.map((x) => [x.row, x.attachment]));
+      assert(q.rows.length === 4, 'attachment query returns all four filtered rows in order');
+      assert(q.rows.every((row, i) => i === 0 || q.rows[i - 1].row < row.row), 'attachment rows sorted unique');
+      assert(q.poisonedPages.length === 0, 'ZIP-level damage must not poison the LCAR page');
+      assert(byRow.get(0)!.status === 'missing', 'row0 ZIP lacks trace.bin -> missing');
+      assert(
+        byRow.get(1)!.status === 'present' && byRow.get(1)!.size === traceOk.length,
+        'row1 trace.bin present with exact size',
+      );
+      assert(
+        byRow.get(2)!.status === 'unreadable' && /truncated/i.test(byRow.get(2)!.reason ?? ''),
+        `truncated ZIP row unreadable, got ${JSON.stringify(byRow.get(2))}`,
+      );
+      assert(
+        byRow.get(3)!.status === 'unreadable' && /CRC/i.test(byRow.get(3)!.reason ?? ''),
+        `corrupt member row unreadable via ZIP CRC, got ${JSON.stringify(byRow.get(3))}`,
+      );
+      const emptyAtt = qEmpty.rows.find((x) => x.row === 0)!.attachment;
+      assert(emptyAtt.status === 'empty' && emptyAtt.size === 0, 'zero-length ZIP member is empty, not unreadable');
+      assert(qEmpty.rows.find((x) => x.row === 1)!.attachment.status === 'missing', 'empty.bin absent from row1');
+
+      // Streaming byte delivery reassembles the member through a tiny chunk.
+      const r2 = await ArchiveReader.open(f8);
+      const target = await r2.resolveAttachment('svcA', 100, 1, 'trace.bin');
+      assert(target.status === 'present' && target.size === traceOk.length, 'resolveAttachment good target');
+      const received: Buffer[] = [];
+      const tinyChunk = Buffer.allocUnsafe(8); // forces multiple read iterations
+      const total = await r2.pipeAttachment(target, tinyChunk, async (b) => {
+        received.push(Buffer.from(b));
+      });
+      const assembled = Buffer.concat(received);
+      assert(total === traceOk.length && assembled.equals(traceOk), 'streamed member bytes exact across chunks');
+      const badTarget = await r2.resolveAttachment('svcA', 100, 3, 'trace.bin');
+      assert(badTarget.status === 'unreadable', 'corrupt row resolves to unreadable target');
+      const missingTarget = await r2.resolveAttachment('svcA', 100, 0, 'trace.bin');
+      assert(missingTarget.status === 'missing', 'missing member resolves to missing target');
+      let rejected = false;
+      try {
+        await r2.resolveAttachment('svcB', 100, 1, 'trace.bin');
+      } catch (err) {
+        rejected = err instanceof AttachmentRowNotInQueryError;
+      }
+      assert(rejected, 'attachment fetch enforces the original service/duration filter');
+      await r2.close();
+    }
+
+    // ---- 9. LCAR page corruption also denies attachment bytes --------------
+    {
+      const r = await ArchiveReader.open(f2);
+      const q = await r.queryAttachments('svcA', 100, 'anything.bin');
+      await r.close();
+      assert(q.poisonedPages.length === 1 && q.poisonedPages[0].columnId === COLUMN_DIAG, 'diag page fault reported');
+      assert(q.rows.length === 2 && q.rows.every((x) => x.attachment.status === 'unreadable'), 'bad LCAR page: every row attachment unreadable');
     }
 
     console.log(`selftest: ${passed} assertions passed`);
