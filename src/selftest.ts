@@ -5,6 +5,7 @@
 import { mkdir, rm, open } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
+import { PassThrough } from 'node:stream';
 import {
   COLUMN_DIAG,
   COLUMN_DURATION,
@@ -25,6 +26,7 @@ import {
 } from './format';
 import { crc32Buffer } from './crc';
 import { ArchiveReader } from './reader';
+import { streamQueryJson } from './serialize';
 
 interface TinyColumn {
   columnId: number;
@@ -132,6 +134,27 @@ function assert(cond: boolean, message: string): void {
   passed++;
 }
 
+/**
+ * Materialize every returned diagnostic through the bounded streaming reader,
+ * mirroring what the serializer does on the wire. Readable values must carry a
+ * reference; unreadable ones carry none.
+ */
+async function materializeDiags(
+  reader: ArchiveReader,
+  q: { rows: { row: number; diag: { readable: boolean; ref: { fileOffset: bigint; length: number } | null } }[] },
+): Promise<Map<number, Buffer>> {
+  const out = new Map<number, Buffer>();
+  for (const x of q.rows) {
+    if (!x.diag.readable) {
+      assert(x.diag.ref === null, `row ${x.row}: unreadable diag must not carry a reference`);
+      continue;
+    }
+    assert(x.diag.ref !== null, `row ${x.row}: readable diag must carry a reference`);
+    out.set(x.row, await reader.readDiagAll(x.diag.ref!));
+  }
+  return out;
+}
+
 async function main(): Promise<void> {
   const dir = path.join(tmpdir(), 'lcar-selftest-' + process.pid);
   await mkdir(dir, { recursive: true });
@@ -169,14 +192,15 @@ async function main(): Promise<void> {
     {
       const r = await ArchiveReader.open(f1);
       const q = await r.query('svcA', 100);
+      const diagByRow = await materializeDiags(r, q);
       await r.close();
       const byRow = new Map(q.rows.map((x) => [x.row, x]));
       assert(q.rows.length === 4, `svcA>=100 returns 4 rows, got ${q.rows.length} (row3 below threshold, row1 other service)`);
       assert([...byRow.keys()].join(',') === '0,2,4,5', 'rows sorted and unique');
-      assert(byRow.get(0)!.diag.readable && byRow.get(0)!.diag.bytes.length === 0, 'zero-byte diag readable as empty');
-      assert(byRow.get(4)!.diag.bytes.equals(Buffer.from([0xff, 0xfe])), 'binary diag bytes preserved on row 4');
+      assert(byRow.get(0)!.diag.readable && diagByRow.get(0)!.length === 0, 'zero-byte diag readable as empty');
+      assert(diagByRow.get(4)!.equals(Buffer.from([0xff, 0xfe])), 'binary diag bytes preserved on row 4');
       assert(byRow.get(2)!.class === 'hit' && byRow.get(0)!.class === 'hit', 'matching service + duration = hit');
-      assert(byRow.get(2)!.diag.bytes.equals(Buffer.from('x')), 'row 2 diagnostic content exact match');
+      assert(diagByRow.get(2)!.equals(Buffer.from('x')), 'row 2 diagnostic content exact match');
       assert(q.poisonedPages.length === 0, 'no poisoned pages on intact archive');
     }
 
@@ -307,14 +331,96 @@ async function main(): Promise<void> {
       ]);
       const r = await ArchiveReader.open(f7);
       const q = await r.query('svcA', 100);
+      const diagByRow = await materializeDiags(r, q);
+      await r.close();
+      assert(q.rows.length === N, 'all five rows returned');
+      assert(diagByRow.get(2)!.equals(big), '2 MiB+ blob streamed back exactly across chunks');
+      assert(diagByRow.get(0)!.length === 0 && diagByRow.get(4)!.length === 0, 'zero rows stay empty');
+      assert(diagByRow.get(1)!.equals(Buffer.from('tiny')), 'small blob before big blob intact');
+      assert(diagByRow.get(3)!.equals(Buffer.from([1, 2, 3])), 'small blob after big blob intact');
+      assert(q.poisonedPages.length === 0, 'large intact page has no faults');
+    }
+
+    // ---- 8. one corrupted byte on a SKIPPED row poisons the whole page, ----
+    // ---- while a later healthy page stays fully readable -------------------
+    const f8 = path.join(dir, 'pageisolation.lcar');
+    await writeTinyArchive(f8, 4, [
+      {
+        columnId: COLUMN_SERVICE,
+        codec: CODEC_BLOB_TABLE,
+        firstRow: 0,
+        values: [Buffer.from('svcA'), Buffer.from('svcB'), Buffer.from('svcA'), Buffer.from('svcA')],
+      },
+      { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [100n, 100n, 100n, 100n] },
+      // First diag page: row 1 is skipped (svcB); flip its value byte only.
+      {
+        columnId: COLUMN_DIAG,
+        codec: CODEC_BLOB_TABLE,
+        firstRow: 0,
+        values: [Buffer.from('good0'), Buffer.from('good1')],
+        tamper: (p) => {
+          const c = Buffer.from(p);
+          c[c.length - 1] ^= 0x5a; // last value's byte belongs to skipped row 1
+          return c;
+        },
+      },
+      // Later page stays intact and must remain readable end to end.
+      {
+        columnId: COLUMN_DIAG,
+        codec: CODEC_BLOB_TABLE,
+        firstRow: 2,
+        values: [Buffer.from('good2'), Buffer.from('good3')],
+      },
+    ]);
+    {
+      const r = await ArchiveReader.open(f8);
+      const q = await r.query('svcA', 100);
+      const diagByRow = await materializeDiags(r, q);
       await r.close();
       const byRow = new Map(q.rows.map((x) => [x.row, x]));
-      assert(q.rows.length === N, 'all five rows returned');
-      assert(byRow.get(2)!.diag.bytes.equals(big), '2 MiB+ blob reassembled exactly across chunks');
-      assert(byRow.get(0)!.diag.bytes.length === 0 && byRow.get(4)!.diag.bytes.length === 0, 'zero rows stay empty');
-      assert(byRow.get(1)!.diag.bytes.equals(Buffer.from('tiny')), 'small blob before big blob intact');
-      assert(byRow.get(3)!.diag.bytes.equals(Buffer.from([1, 2, 3])), 'small blob after big blob intact');
-      assert(q.poisonedPages.length === 0, 'large intact page has no faults');
+      assert([...byRow.keys()].join(',') === '0,2,3', 'rows 0,2,3 returned; row 1 skipped');
+      assert(!byRow.get(0)!.diag.readable, 'page fault: returned row 0 diag unreadable even though only the skipped row was corrupted');
+      assert(byRow.get(2)!.diag.readable && diagByRow.get(2)!.equals(Buffer.from('good2')), 'later healthy page row 2 readable');
+      assert(byRow.get(3)!.diag.readable && diagByRow.get(3)!.equals(Buffer.from('good3')), 'later healthy page row 3 readable');
+      const faults = q.poisonedPages.filter((p) => p.columnId === COLUMN_DIAG);
+      assert(faults.length === 1 && faults[0].firstRow === 0, 'exactly one diag page (firstRow 0) reported poisoned');
+    }
+
+    // ---- 9. streaming serializer: exact wire JSON incl. backpressure -------
+    {
+      const r = await ArchiveReader.open(f7);
+      const q = await r.query('svcA', 100);
+      // A PassThrough buffers and signals backpressure; collect every chunk.
+      const sink = new PassThrough();
+      const chunks: Buffer[] = [];
+      sink.on('data', (d: Buffer) => chunks.push(d));
+      const done = new Promise<void>((resolve, reject) => sink.once('error', reject).once('end', resolve));
+      await streamQueryJson(sink, r, q);
+      sink.end();
+      await done;
+      await r.close();
+      const text = Buffer.concat(chunks).toString('utf8');
+      const parsed = JSON.parse(text) as {
+        service: string;
+        rows: { row: number; diag: { readable: boolean; dataBase64?: string } }[];
+        poisonedPages: unknown[];
+      };
+      assert(parsed.service === 'svcA' && parsed.rows.length === 5, 'streamed document is valid JSON with all rows');
+      // Empty diag -> empty base64 string; big diag -> exact round trip.
+      const row0 = parsed.rows.find((x) => x.row === 0)!;
+      assert(row0.diag.readable && row0.diag.dataBase64 === '', 'zero-byte value serializes as empty dataBase64');
+      const row2 = parsed.rows.find((x) => x.row === 2)!;
+      assert(
+        Buffer.from(row2.diag.dataBase64!, 'base64').equals(
+          Buffer.allocUnsafe(2 * 1024 * 1024 + 37).fill(0).map((_, i) => (i * 31 + 7) & 0xff),
+        ),
+        'streamed base64 of the 2 MiB+ blob decodes back to the exact raw bytes',
+      );
+      // Key order must match the documented / legacy JSON.stringify layout.
+      assert(
+        text.startsWith('{"service":"svcA","minDurationMs":100,"totalRows":5,"rows":['),
+        'top-level key order matches the legacy JSON shape',
+      );
     }
 
     console.log(`selftest: ${passed} assertions passed`);

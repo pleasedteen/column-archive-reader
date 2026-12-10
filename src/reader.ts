@@ -1,12 +1,17 @@
 /**
  * Bounded-memory LCAR reader.
  *
- * Memory strategy for the 224 MiB page:
+ * Memory strategy for the 224 MiB page (and any single huge diagnostic):
  *  - Only the 64-byte file header and the small catalog are read fully.
- *  - A page is streamed in fixed-size chunks; CRC-32 is updated incrementally.
- *  - For blob pages only the rows the current query needs are copied out,
- *    and only the rows that survive service/duration filtering are kept.
- *  - A single reusable chunk buffer is shared by every page in a query.
+ *  - A page is streamed in fixed-size chunks; CRC-32 is updated incrementally,
+ *    so every byte of every page is validated without the page ever residing
+ *    in memory as a whole.
+ *  - Blob pages keep only the (small) offset table plus, for rows the current
+ *    query returns, an on-disk byte-range reference (file offset + length).
+ *    The diagnostic bytes themselves are never retained by a query.
+ *  - Consumers read a referenced blob on demand through streamDiagBlob(),
+ *    which yields bounded chunks; the JSON serializer turns those chunks
+ *    straight into base64 on the wire, one chunk at a time.
  */
 import { open, type FileHandle } from 'node:fs/promises';
 import {
@@ -27,9 +32,21 @@ import {
 } from './format';
 import { CRC_INIT, crc32Buffer, crc32Update } from './crc';
 
+/**
+ * On-disk location of one readable diagnostic value. The bytes are only read
+ * back on demand (see streamDiagBlob), so holding a reference costs O(1)
+ * memory regardless of the blob's size.
+ */
+export interface DiagBlobRef {
+  /** Absolute byte offset inside the archive file. */
+  fileOffset: bigint;
+  /** Value length in bytes (0 is a legal, readable zero-length value). */
+  length: number;
+}
+
 export interface DiagValue {
-  /** Raw diagnostic bytes; always present when readable is true (may be empty). */
-  bytes: Buffer;
+  /** Present and populated only when readable is true. */
+  ref: DiagBlobRef | null;
   readable: boolean;
 }
 
@@ -66,28 +83,7 @@ interface Segment {
   faultReason?: string;
 }
 
-/** Rows we still need from a blob page, kept sorted for the streaming pass. */
-class SortedWanted {
-  private rows: number[];
-  private idx = 0;
-  constructor(wanted: Iterable<number>, private readonly firstRow: number) {
-    this.rows = [...wanted].sort((a, b) => a - b);
-  }
-  get done(): boolean {
-    return this.idx >= this.rows.length;
-  }
-  get headLocal(): number {
-    return this.rows[this.idx] - this.firstRow;
-  }
-  advance(): void {
-    this.idx++;
-  }
-  get size(): number {
-    return this.rows.length;
-  }
-}
-
-const STREAM_CHUNK = 1 * 1024 * 1024;
+const STREAM_CHUNK = 256 * 1024;
 const EMPTY_BUF = Buffer.alloc(0);
 
 export class ArchiveReader {
@@ -129,7 +125,8 @@ export class ArchiveReader {
     const entryCount = catBody.readUInt32LE(0);
     if (catBody.length !== catalogBodyLength(entryCount)) {
       throw new Error('catalog length mismatch');
-    }    const entries = decodeCatalogEntries(catBody.subarray(4), entryCount);
+    }
+    const entries = decodeCatalogEntries(catBody.subarray(4), entryCount);
     const fileSize = (await this.fh.stat()).size;
 
     const segments: Segment[][] = [[], [], []];
@@ -189,25 +186,29 @@ export class ArchiveReader {
   }
 
   /**
-   * Read a blob page and extract only `wantedRows`, streaming the value region.
-   * Throws (page fault) on any CRC/boundary/truncation problem.
+   * Stream a whole blob page once, validating every payload byte with the
+   * incremental CRC-32, and hand back O(1)-size byte-range references for the
+   * rows in `wantedRows`. No value bytes are retained: even a 224 MiB page
+   * only keeps its offset table plus the requested references.
+   *
+   * Because the full payload (offset table AND value region) is checksummed,
+   * a single corrupted value byte — including one belonging to a skipped row —
+   * fails the page CRC and the caller marks the entire column segment
+   * unreadable, while later healthy pages keep working.
    */
-  private async streamBlobPage(
+  private async scanBlobPage(
     seg: Segment,
-    wantedRows: Iterable<number>,
+    wantedRows: ReadonlyArray<number>,
     chunk: Buffer,
-  ): Promise<Map<number, Buffer>> {
-    const wanted = new SortedWanted(wantedRows, seg.entry.firstRow);
-    const out = new Map<number, Buffer>();
-    if (wanted.size === 0) return out;
-
+  ): Promise<Map<number, DiagBlobRef>> {
     const n = seg.frame.rowCount;
     const offsetsBytes = 4 * (n + 1);
     if (offsetsBytes > seg.frame.payloadLen) throw new Error('blob page offset table truncated');
-    const offsets = await this.readAt(offsetsBytes, seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE));
+    const payloadBase = seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE);
+    const offsets = await this.readAt(offsetsBytes, payloadBase);
     const valuesLen = seg.frame.payloadLen - offsetsBytes;
 
-    // Boundary validation: strictly non-decreasing offsets ending at values region length.
+    // Boundary validation: non-decreasing offsets ending at the value length.
     let prev = 0;
     for (let i = 0; i <= n; i++) {
       const v = offsets.readUInt32LE(i * 4);
@@ -218,87 +219,51 @@ export class ArchiveReader {
     }
     if (prev !== valuesLen) throw new Error('blob offset table end does not match page value boundary');
 
-    const valuesBase = seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE + offsetsBytes);
+    // Resolve the wanted rows to their value ranges before streaming.
+    const base = seg.entry.firstRow;
+    const wanted = wantedRows
+      .map((r) => {
+        const local = r - base;
+        if (local < 0 || local >= n) throw new Error('internal: wanted row outside page segment');
+        const start = offsets.readUInt32LE(local * 4);
+        const end = offsets.readUInt32LE((local + 1) * 4);
+        if (start > end || end > valuesLen) throw new Error('blob value range outside page');
+        return { row: r, start, end };
+      })
+      .sort((a, b) => a.start - b.start);
+
+    const refs = new Map<number, DiagBlobRef>();
+    const valuesBase = payloadBase + BigInt(offsetsBytes);
+
+    // Single linear pass over the value region. Every chunk feeds the CRC
+    // exactly once; wanted ranges are captured as references as we pass them.
+    // A value (or even a zero-length one) may start exactly on a chunk
+    // boundary or span several chunks, so advances are driven by `start` and
+    // references are only emitted once the whole range has streamed by.
     let crc = CRC_INIT;
     crc = crc32Update(crc, offsets); // CRC covers the whole payload, offsets included
+    let consumed = 0; // bytes of the value region checksummed so far
+    let wi = 0; // next wanted range to resolve
 
-    // Streaming window over the value region, expressed in absolute offsets:
-    //   loaded [winStart, winStart+winLen); next unseen byte is `consumed`.
-    // Wanted rows are sparse, so the window is advanced until it contains the
-    // requested value's START; whole windows in between are checksummed only.
-    let winStart = 0;
-    let winLen = 0;
-    let consumed = 0;
-
-    const ensureWindow = async (): Promise<void> => {
-      if (consumed >= valuesLen) return;
-      const want = Math.min(STREAM_CHUNK, valuesLen - consumed);
-      const res = await this.fh.read(chunk, 0, want, valuesBase + BigInt(consumed));
-      if (res.bytesRead !== want) throw new Error('blob value region truncated');
-      crc = crc32Update(crc, chunk.subarray(0, want));
-      winStart = consumed;
-      winLen = want;
-      consumed += want;
-    };
-
-    const copyRange = (start: number, end: number): Buffer => {
-      if (end < start || start < winStart || end > winStart + winLen) {
-        throw new Error('internal: requested bytes outside buffered window');
+    while (wi < wanted.length || consumed < valuesLen) {
+      if (consumed < valuesLen) {
+        const want = Math.min(chunk.length, valuesLen - consumed);
+        const res = await this.fh.read(chunk, 0, want, valuesBase + BigInt(consumed));
+        if (res.bytesRead !== want) throw new Error('blob value region truncated');
+        crc = crc32Update(crc, chunk.subarray(0, want));
+        consumed += want;
       }
-      if (end === start) return EMPTY_BUF; // zero-length row: readable, distinct from unreadable
-      return Buffer.from(chunk.subarray(start - winStart, end - winStart));
-    };
-
-    while (!wanted.done) {
-      const local = wanted.headLocal;
-      const start = offsets.readUInt32LE(local * 4);
-      const end = offsets.readUInt32LE((local + 1) * 4);
-      if (start > end || end > valuesLen) throw new Error('blob value range outside page');
-
-      // Zero-length value (start === end), including a page whose whole value
-      // region is empty: it is readable as an empty buffer without any window.
-      if (start === end) {
-        out.set(seg.entry.firstRow + local, EMPTY_BUF);
-        wanted.advance();
-        continue;
+      // Emit references whose entire range (end is exclusive) is now consumed.
+      while (wi < wanted.length && wanted[wi].end <= consumed) {
+        const w = wanted[wi];
+        if (w.start > consumed) throw new Error('internal: blob range outside streamed region');
+        refs.set(w.row, { fileOffset: valuesBase + BigInt(w.start), length: w.end - w.start });
+        wi++;
       }
-
-      // Advance windows until the one containing `start` is loaded. Each
-      // ensureWindow call reads and checksums the next chunk exactly once,
-      // so windows skipped between sparse rows still feed the CRC.
-      while (!(start >= winStart && start < winStart + winLen)) {
-        if (consumed >= valuesLen) throw new Error('internal: window advanced past value region');
-        await ensureWindow();
-      }
-      // A value larger than one chunk keeps loading windows until `end` is
-      // buffered. Assemble it by filling a pre-sized result buffer with global
-      // value-region offsets, which avoids mixing window-relative coordinates.
-      if (end <= winStart + winLen) {
-        out.set(seg.entry.firstRow + local, copyRange(start, end));
-      } else {
-        const result = Buffer.allocUnsafe(end - start);
-        let filled = 0; // bytes of this value copied so far
-        for (;;) {
-          const windowEnd = winStart + winLen;
-          const copyStart = Math.max(start, winStart);
-          const copyEnd = Math.min(end, windowEnd);
-          if (copyEnd > copyStart) {
-            chunk.copy(result, filled, copyStart - winStart, copyEnd - winStart);
-            filled += copyEnd - copyStart;
-          }
-          if (consumed >= end) break;
-          await ensureWindow();
-        }
-        if (filled !== end - start) throw new Error('internal: partial blob assembly');
-        out.set(seg.entry.firstRow + local, result);
-      }
-      wanted.advance();
     }
-
-    // Drain the remainder so every payload byte is checksummed exactly once.
-    while (consumed < valuesLen) await ensureWindow();
+    if (wi !== wanted.length) throw new Error('internal: not all wanted blobs were resolved');
     if (crc !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
-    return out;
+    return refs;
   }
 
   /** Small-pages path: read the full payload (still bounded, pages are small). */
@@ -427,10 +392,10 @@ export class ArchiveReader {
       else returned.push(r);
     }
 
-    // ---- Column 2: diagnostics, streamed, only returned rows ---------------
+    // ---- Column 2: diagnostics, streamed; only byte-range refs are kept ----
     const rows: QueryRow[] = new Array(returned.length);
     const diagState = new Uint8Array(totalRows); // 0 unknown, 1 readable, 3 unreadable
-    const diagBytes = new Map<number, Buffer>();
+    const diagRefs = new Map<number, DiagBlobRef>();
 
     for (const seg of segments[COLUMN_DIAG]) {
       const base = seg.entry.firstRow;
@@ -445,11 +410,11 @@ export class ArchiveReader {
       try {
         if (seg.frame.codec !== CODEC_BLOB_TABLE) throw new Error('diag page has wrong codec');
         if (wanted.length > 0) {
-          // Small pages still go through the same streaming/Crc path so that
-          // every byte of every page is validated exactly once.
-          const extracted = await this.streamBlobPage(seg, wanted, smallBuf);
-          for (const [r, value] of extracted) {
-            diagBytes.set(r, value);
+          // Small and huge pages take the same streaming path: every byte is
+          // CRC-validated once and only on-disk references are retained.
+          const refs = await this.scanBlobPage(seg, wanted, smallBuf);
+          for (const [r, ref] of refs) {
+            diagRefs.set(r, ref);
             diagState[r] = 1;
           }
         } else {
@@ -457,6 +422,8 @@ export class ArchiveReader {
           await this.verifyPageOnly(seg, smallBuf);
         }
       } catch (err) {
+        // A fault anywhere on the page (even a flipped byte on the last,
+        // skipped row) poisons the diagnostics of every row it covers.
         addFault(seg, (err as Error).message);
         for (const r of wanted) diagState[r] = 3;
       }
@@ -475,8 +442,8 @@ export class ArchiveReader {
         durationMs: dur === 1 || dur === 2 ? (durations.get(r) ?? null) : null,
         diag:
           diagState[r] === 1
-            ? { bytes: diagBytes.get(r) ?? EMPTY_BUF, readable: true }
-            : { bytes: EMPTY_BUF, readable: false },
+            ? { ref: diagRefs.get(r) ?? { fileOffset: 0n, length: 0 }, readable: true }
+            : { ref: null, readable: false },
       };
     }
 
@@ -506,5 +473,40 @@ export class ArchiveReader {
       offset += BigInt(want);
     }
     if (crc !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
+  }
+
+  /**
+   * Read back one referenced diagnostic value as bounded chunks. Each yielded
+   * buffer is at most `chunkBytes` (default 1 MiB) and is valid only until the
+   * next iteration, so callers must consume/copy it immediately.
+   */
+  async *streamDiagBlob(
+    ref: DiagBlobRef,
+    chunkBytes: number = STREAM_CHUNK,
+  ): AsyncGenerator<Buffer, void, void> {
+    let remaining = ref.length;
+    let offset = ref.fileOffset;
+    while (remaining > 0) {
+      const want = Math.min(chunkBytes, remaining);
+      const buf = Buffer.allocUnsafe(want);
+      const res = await this.fh.read(buf, 0, want, offset);
+      if (res.bytesRead !== want) throw new Error(`short read for diagnostic blob at ${offset}`);
+      yield buf;
+      remaining -= want;
+      offset += BigInt(want);
+    }
+  }
+
+  /** Convenience: materialize a whole referenced value (used by tests/clients). */
+  async readDiagAll(ref: DiagBlobRef): Promise<Buffer> {
+    if (ref.length === 0) return EMPTY_BUF;
+    const out = Buffer.allocUnsafe(ref.length);
+    let filled = 0;
+    for await (const part of this.streamDiagBlob(ref)) {
+      part.copy(out, filled);
+      filled += part.length;
+    }
+    if (filled !== ref.length) throw new Error('internal: short diagnostic materialization');
+    return out;
   }
 }
