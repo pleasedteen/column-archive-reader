@@ -6,22 +6,26 @@
 - 语言/运行时：TypeScript + Node.js（仅用 Node 内置模块，`npm install` 只装编译期类型）
 - 归档：三列（服务名 / 耗时毫秒 / 诊断字节），各列独立分页，页在文件中乱序排列
 - 每页独立 CRC-32 校验；单页损坏只使该页覆盖的列段不可用，其它列与后续完好页照常使用
-- 有界内存：224 MiB 的大诊断页按 1 MiB 块流式读取并增量校验，单查询进程峰值 RSS < 80 MiB
-- 一条命令完成“生成 → 完好轮查询 → 损坏轮查询 → 逐行核对 → RSS/时限断言”的对照回放
+- 有界内存：224 MiB 的大诊断页按块流式校验；单条 ~192 MiB 的诊断值也只在
+  “校验时定位、序列化时重读分块输出”，从不整体进内存，服务进程峰值 RSS < 160 MiB
+- 一条命令完成“生成 → 完好轮查询 → 损坏轮查询 → 逐行逐字节核对 → RSS/时限断言”的对照回放
 
 ## 快速开始
 
 ```bash
 npm install          # 仅安装 typescript / @types/node（编译期）
 npm run build        # tsc 编译到 dist/
-npm test             # 小归档上的功能/损坏/边界/零字节自测（20 个断言）
+npm test             # 小归档上的功能/损坏/边界/零字节/序列化自测（58 个断言）
 
-# 一条命令的对照回放（默认 6.6 万行、224 MiB 诊断大页、门限 1300ms、服务 billing）
+# 一条命令的对照回放（默认 6.6 万行、224 MiB 诊断大页、其中单行 ~192 MiB、
+# 门限 1300ms、服务 billing；两轮各起一个全新 HTTP 服务进程）
 npm run replay -- --data-dir ./lcar-data
 ```
 
-回放输出两轮的逐行核对表（按原始行号、每行一次）、各自峰值 RSS 与总耗时，并在任一轮
-峰值 RSS 超过 160 MiB 或总时长超过 80 s 时以非零码退出。
+回放对完好轮与损坏轮各启动一个全新 HTTP 服务进程执行同一查询，把响应体（完好轮约
+268 MiB JSON）落盘后**流式**解析：每个返回行的诊断字节与确定性生成模型逐字节核对，
+再按原始行号对照两轮结果，打印各自峰值 RSS 与总耗时；任一轮服务进程峰值 RSS 超过
+160 MiB 或总时长超过 80 s 时以非零码退出。
 
 单独使用各组件：
 
@@ -29,13 +33,14 @@ npm run replay -- --data-dir ./lcar-data
 # 归档生成器（行数、大页 MiB 可选）
 node dist/generator.js ./lcar-data/a.lcar [rows=66000] [bigPageMiB=224]
 
-# 一次性查询（独立短生命周期进程，stderr 打印 peakRssKiB）
+# 一次性查询（独立短生命周期进程，JSON 流式写到 stdout，stderr 打印 peakRssKiB）
 node dist/query-cli.js --archive ./lcar-data/a.lcar --service billing --min-duration-ms 1300
 
-# 制造一份损坏副本（可信目录不动，翻转一个服务页 + 大诊断页的值区字节）
+# 制造一份损坏副本（可信目录不动；翻转大诊断页中另一行值的末字节 + 一个服务页）
 node dist/corrupt.js ./lcar-data/a.lcar ./lcar-data/a-corrupt.lcar
 
-# 常驻 HTTP 服务
+# 常驻 HTTP 服务（--port 0 表示由内核分配端口，启动行打印实际端口；
+# 退出前在 stderr 打印 peakRssKiB）
 node dist/server.js --archive ./lcar-data/a.lcar --port 8080
 curl "http://127.0.0.1:8080/query?service=billing&minDurationMs=1300"
 ```
@@ -129,7 +134,9 @@ CRC-32 采用 ISO 3309 / ITU-T V.42 多项式（与 zlib/gzip 相同），通过
 ## HTTP 接口
 
 - `GET /health` → `{"ok":true}`
-- `GET /query?service=<名称>&minDurationMs=<整数>` → 与一次性查询相同结构的 JSON：
+- `GET /query?service=<名称>&minDurationMs=<整数>` → 与一次性查询相同结构的 JSON。
+  响应为**流式输出**（chunked）：诊断值的 base64 按块编码随生成随发送，单行 ~192 MiB
+  的诊断（约 256 MiB base64）也不会在服务进程内整体驻留。
 
 ```json
 {
@@ -149,12 +156,17 @@ CRC-32 采用 ISO 3309 / ITU-T V.42 多项式（与 zlib/gzip 相同），通过
 
 ## 内存与时序设计要点
 
-- 只整读 64 字节文件头与很小的目录；数据页一律按块流式处理。
-- blob 页先读偏移表做边界/单调性校验，再按“本次查询实际需要的行”稀疏提取，
-  其余窗口仅参与 CRC 不累加内容；诊断字节只为最终返回的行保留。
-- 复用单个 1 MiB 块缓冲；服务名/耗时页本身很小，整页读取仍远低于预算。
-- 对照回放的每个查询都在**全新的短生命周期 Node 进程**中运行，峰值 RSS 同时用进程
-  自身读取的 `/proc/self/status: VmHWM` 与父进程轮询的 `VmRSS` 两路度量取较大值。
+- 只整读 64 字节文件头与很小的目录；数据页一律按 256 KiB 块流式处理。
+- 诊断列分两个阶段：**查询时**对每个诊断页做整页校验（偏移表边界/单调性检查 +
+  全载荷增量 CRC-32），只为本次返回的行记录 `(offset, length)` 定位，不保留任何
+  诊断字节；**序列化时**再按定位从磁盘分块重读，base64 以 3 字节对齐的块边编码边
+  写进响应流。整页 CRC 先于任何一行输出完成校验，因此哪怕损坏的是同页另一行的
+  末字节，该页所有返回行也一律 `readable=false`。
+- blob 偏移表整读（6 万行约 240 KiB）并做边界/单调性校验；服务名/耗时页本身很小，
+  整页读取仍远低于预算。
+- 对照回放的每一轮都在**全新的 HTTP 服务进程**中进行：峰值 RSS 同时取进程自身退出前
+  报告的 `/proc/self/status: VmHWM` 与父进程轮询的 `VmRSS` 两路度量的较大值；
+  响应体落盘后由回放进程流式逐字节核对，回放自身同样不驻留大值。
 
 ## 目录结构
 
@@ -162,11 +174,12 @@ CRC-32 采用 ISO 3309 / ITU-T V.42 多项式（与 zlib/gzip 相同），通过
 src/
   format.ts     LCAR v1 二进制布局、编解码与校验常量
   crc.ts        增量 CRC-32（zlib.crc32 封装）
-  reader.ts     有界内存读取器与 hit/review/skip 查询语义
-  generator.ts  确定性归档生成器（乱序页、独立分页、224 MiB 流式大页）
-  corrupt.ts    损坏副本构造（目录不动，定向翻转值区字节）
+  reader.ts     有界内存读取器：页校验 + 诊断定位 + hit/review/skip 查询语义
+  serialize.ts  流式 JSON 序列化器（CLI 与 HTTP 服务共用，base64 分块输出）
+  generator.ts  确定性归档生成器（乱序页、独立分页、224 MiB 大页、单行 ~192 MiB）
+  corrupt.ts    损坏副本构造（目录不动，翻转同页另一行值的末字节）
   query-cli.ts  一次性查询进程（JSON 到 stdout，峰值 RSS 到 stderr）
-  server.ts     常驻 HTTP 服务
+  server.ts     常驻 HTTP 服务（流式响应，退出前报告峰值 RSS）
   replay.ts     一条命令的对照回放与断言
-  selftest.ts   小归档正确性/损坏/边界/零字节自测
+  selftest.ts   小归档正确性/损坏/边界/零字节/序列化自测
 ```

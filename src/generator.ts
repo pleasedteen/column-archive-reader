@@ -4,11 +4,13 @@
  * Produces a deterministic three-column archive:
  *   - service names (blob pages, independent paging)
  *   - durationMs    (int64 pages, independent paging)
- *   - diagnostics   (blob pages; one page holds exactly 224 MiB of raw bytes)
+ *   - diagnostics   (blob pages; one page holds exactly 224 MiB of raw bytes,
+ *     ~192 MiB of which belong to a single row)
  *
  * Pages are written in shuffled order and each column is paged independently,
- * so page order on disk is unrelated to row order. A companion .source.json
- * records every generated value for independent round-trip checking.
+ * so page order on disk is unrelated to row order. Diagnostic sizes and bytes
+ * are reproducible from (row, seed) alone — see diagSizeOfRow/createDiagFill —
+ * so the replay can verify every returned byte without a sidecar copy.
  */
 import { open } from 'node:fs/promises';
 import {
@@ -47,11 +49,60 @@ export const DEFAULT_OPTIONS: GenerateOptions = {
   seed: 20261210,
 };
 
+/**
+ * Bumped whenever the deterministic content model (diag sizes or fill bytes)
+ * changes; the replay regenerates archives whose descriptor predates it.
+ */
+export const DIAG_MODEL_VERSION = 2;
+
 const SERVICES = ['billing', 'auth', 'gateway', 'search', 'cart', 'notify', 'report', 'ledger'];
 const SERVICE_PAGE_ROWS = 5000;
 const DURATION_PAGE_ROWS = 4000;
 const BIG_DIAG_ROWS = 60_000;
 const SCRATCH_SIZE = 256 * 1024;
+
+/**
+ * One row of the big diagnostic page carries a single ~192 MiB value: the
+ * reader must stream it back out without ever holding it whole. The row takes
+ * 6/7 of the page budget plus a deliberately odd extra (not a multiple of 3,
+ * so streaming base64 padding is exercised); the other rows share the rest.
+ */
+const BIG_ROW_SHARE_NUM = 6;
+const BIG_ROW_SHARE_DEN = 7;
+const BIG_ROW_EXTRA = 12_347;
+
+/** Row index (inside the big diagnostic page) that holds the huge value. */
+export function bigRowIndex(opts: GenerateOptions): number {
+  const bigDiagRows = Math.min(BIG_DIAG_ROWS, opts.rows - 1);
+  return Math.min(7, Math.max(1, bigDiagRows));
+}
+
+/**
+ * Deterministic diagnostic size model, shared by the generator and the
+ * replay's byte-exact verifier. Row 0 is the zero-length anchor row.
+ */
+export function diagSizeOfRow(row: number, opts: GenerateOptions): number {
+  if (row === 0) return 0;
+  const bigDiagRows = Math.min(BIG_DIAG_ROWS, opts.rows - 1);
+  const bigPageBudget = Math.round((opts.bigPageBytes * bigDiagRows) / BIG_DIAG_ROWS);
+  if (row <= bigDiagRows) {
+    const payers = Math.max(1, bigDiagRows);
+    if (payers === 1) return bigPageBudget;
+    const bigRow = bigRowIndex(opts);
+    const share = Math.floor((bigPageBudget * BIG_ROW_SHARE_NUM) / BIG_ROW_SHARE_DEN) + BIG_ROW_EXTRA;
+    // Keep at least one byte for every other row on the page.
+    const bigRowBytes = Math.min(share, bigPageBudget - (payers - 1));
+    if (row === bigRow) return bigRowBytes;
+    const rest = bigPageBudget - bigRowBytes;
+    const base = Math.floor(rest / (payers - 1));
+    const remainder = rest - base * (payers - 1);
+    const remainderRow = bigDiagRows === bigRow ? 1 : bigDiagRows;
+    return base + (row === remainderRow ? remainder : 0);
+  }
+  let s = 64 + ((row * 37) % 900);
+  if (row % 97 === 0) s = 0; // some empty rows on the tail page
+  return s;
+}
 
 /** Deterministic PRNG (mulberry32). */
 export function mulberry32(seed: number): () => number {
@@ -79,6 +130,9 @@ export interface GenerateSummary extends GenerateOptions {
   pages: number;
   bigDiagPage: { firstRow: number; rowCount: number; rawBytes: number };
   smallDiagPage: { firstRow: number; rowCount: number; rawBytes: number };
+  /** Row holding the single ~192 MiB diagnostic value, and its exact size. */
+  bigRow: number;
+  bigRowBytes: number;
 }
 
 /**
@@ -86,7 +140,8 @@ export interface GenerateSummary extends GenerateOptions {
  * line up with the other columns:
  *   - anchor page: row 0 alone (zero-length diagnostic, must survive a big-page
  *     corruption so 0-byte-readable stays distinct from "unreadable"),
- *   - big page:    rows 1 .. bigDiagRows (the 224 MiB raw-byte page),
+ *   - big page:    rows 1 .. bigDiagRows (the 224 MiB raw-byte page; one row
+ *     holds ~192 MiB of it),
  *   - tail page:   the remaining rows.
  */
 function buildPageSpecs(
@@ -171,26 +226,21 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
     // yields a few dozen hits for a target-service threshold query.
     durationOf[r] =
       rand() < 0.007 ? opts.minDurationMs + Math.floor(rand() * 500) : 1 + Math.floor(rand() * 900);
-    if (r <= bigDiagRows) {
-      diagSizeOf[r] = Math.max(1, Math.floor(bigPageBudget / bigDiagRows));
-    } else {
-      diagSizeOf[r] = 64 + ((r * 37) % 900);
-      if (r % 97 === 0) diagSizeOf[r] = 0; // some empty rows on the tail page
-    }
   }
 
-  // Reconcile the big page (rows 1..bigDiagRows) to exactly bigPageBudget raw
-  // bytes; equal shares plus a remainder assigned to the final big-page row.
-  const payers = Math.max(1, bigDiagRows);
-  const base = Math.floor(bigPageBudget / payers);
-  let assigned = 0;
-  for (let r = 1; r <= bigDiagRows; r++) {
-    diagSizeOf[r] = base;
-    assigned += base;
+  // The row carrying the ~192 MiB diagnostic is forced to be a guaranteed hit
+  // (target service, above-threshold duration) on the service page covering
+  // row 0, which the corruption plan never touches.
+  const bigRow = bigRowIndex(opts);
+  if (bigRow >= 1 && bigRow < opts.rows) {
+    serviceOf[bigRow] = opts.targetService;
+    durationOf[bigRow] = opts.minDurationMs + 257;
   }
-  const remainder = bigPageBudget - assigned;
-  if (remainder < 0) throw new Error('big page reconciliation produced negative size');
-  diagSizeOf[bigDiagRows] += remainder;
+
+  // Diagnostic sizes come straight from the exported deterministic model so
+  // the replay can recompute every expected length independently.
+  for (let r = 0; r < opts.rows; r++) diagSizeOf[r] = diagSizeOfRow(r, opts);
+
   let bigRaw = 0;
   for (let r = 1; r <= bigDiagRows; r++) bigRaw += diagSizeOf[r];
   if (bigRaw !== bigPageBudget) throw new Error('internal: big page budget mismatch');
@@ -282,17 +332,17 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
         writePos += BigInt(tableBytes);
 
         for (let i = 0; i < n; i++) {
-          const size = diagSizeOf[s.firstRow + i];
+          const row = s.firstRow + i;
+          const size = diagSizeOf[row];
+          const fill = createDiagFill(row, size, opts.seed);
           let remaining = size;
-          let written = 0;
           while (remaining > 0) {
             const take = Math.min(remaining, SCRATCH_SIZE);
-            fillDiag(scratch, take, s.firstRow + i, size, opts.seed, written);
+            fillDiagChunk(fill, scratch, take);
             crc = crc32Update(crc, scratch.subarray(0, take));
             await fh.write(scratch, 0, take, Number(writePos));
             writePos += BigInt(take);
             remaining -= take;
-            written += take;
           }
         }
         // Rewrite frame header now that the CRC is known.
@@ -347,6 +397,8 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
         rowCount: opts.rows - tailFirst,
         rawBytes: smallRaw,
       },
+      bigRow,
+      bigRowBytes: diagSizeOf[bigRow] ?? 0,
     };
     return summary;
   } finally {
@@ -370,15 +422,31 @@ function buildBlobPayload(n: number, valueAt: (i: number) => Buffer): Buffer {
 /**
  * Deterministic diagnostic fill. Bytes span the full 0..255 range (binary
  * safe, NULs included) and are reproducible from (row, size, seed) without
- * storing the 224 MiB anywhere. `offset` continues a blob across chunks.
+ * storing the 224 MiB anywhere. The state chains across chunks, so the byte
+ * stream of a row is independent of the chunk sizes used by writer/verifier.
  */
-function fillDiag(scratch: Buffer, take: number, row: number, size: number, seed: number, offset: number): void {
-  let x = (Math.imul(row + 1, 0x9e3779b9) ^ Math.imul(seed, 0x85ebca6b) ^ Math.imul(size + 7, 0xc2b2ae35)) >>> 0;
+export interface DiagFill {
+  x: number;
+  pos: number;
+}
+
+export function createDiagFill(row: number, size: number, seed: number): DiagFill {
+  return {
+    x: (Math.imul(row + 1, 0x9e3779b9) ^ Math.imul(seed, 0x85ebca6b) ^ Math.imul(size + 7, 0xc2b2ae35)) >>> 0,
+    pos: 0,
+  };
+}
+
+export function fillDiagChunk(state: DiagFill, out: Buffer, take: number): void {
+  let x = state.x;
+  let pos = state.pos;
   for (let i = 0; i < take; i++) {
-    const pos = offset + i;
     x = (Math.imul(x ^ (x >>> 13), 0x27d4eb2f) + 0x165667b1 + pos) >>> 0;
-    scratch[i] = x & 0xff;
+    out[i] = x & 0xff;
+    pos++;
   }
+  state.x = x;
+  state.pos = pos;
 }
 
 async function main(): Promise<void> {

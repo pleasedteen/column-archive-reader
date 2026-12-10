@@ -24,7 +24,27 @@ import {
   type CatalogEntry,
 } from './format';
 import { crc32Buffer } from './crc';
-import { ArchiveReader } from './reader';
+import { ArchiveReader, type QueryResult } from './reader';
+import { B64StreamEncoder, streamResultJson, type JsonSink } from './serialize';
+
+/** Collect a returned row's diagnostic bytes (small test values only). */
+async function diagBytes(reader: ArchiveReader, q: QueryResult, row: number): Promise<Buffer> {
+  const loc = q.diagLocators.get(row);
+  if (!loc) throw new Error(`row ${row} has no diagnostic locator`);
+  return reader.readDiagValue(loc);
+}
+
+/** Serialize a query result into a single string (small results only). */
+async function resultToString(q: QueryResult, reader: ArchiveReader): Promise<string> {
+  let out = '';
+  const sink: JsonSink = {
+    write: async (chunk) => {
+      out += chunk.toString();
+    },
+  };
+  await streamResultJson(q, reader, sink);
+  return out;
+}
 
 interface TinyColumn {
   columnId: number;
@@ -169,15 +189,16 @@ async function main(): Promise<void> {
     {
       const r = await ArchiveReader.open(f1);
       const q = await r.query('svcA', 100);
-      await r.close();
       const byRow = new Map(q.rows.map((x) => [x.row, x]));
       assert(q.rows.length === 4, `svcA>=100 returns 4 rows, got ${q.rows.length} (row3 below threshold, row1 other service)`);
       assert([...byRow.keys()].join(',') === '0,2,4,5', 'rows sorted and unique');
-      assert(byRow.get(0)!.diag.readable && byRow.get(0)!.diag.bytes.length === 0, 'zero-byte diag readable as empty');
-      assert(byRow.get(4)!.diag.bytes.equals(Buffer.from([0xff, 0xfe])), 'binary diag bytes preserved on row 4');
+      assert(byRow.get(0)!.diag.readable && byRow.get(0)!.diag.length === 0, 'zero-byte diag readable as empty');
+      assert((await diagBytes(r, q, 0)).length === 0, 'zero-byte diag streams back empty');
+      assert((await diagBytes(r, q, 4)).equals(Buffer.from([0xff, 0xfe])), 'binary diag bytes preserved on row 4');
       assert(byRow.get(2)!.class === 'hit' && byRow.get(0)!.class === 'hit', 'matching service + duration = hit');
-      assert(byRow.get(2)!.diag.bytes.equals(Buffer.from('x')), 'row 2 diagnostic content exact match');
+      assert((await diagBytes(r, q, 2)).equals(Buffer.from('x')), 'row 2 diagnostic content exact match');
       assert(q.poisonedPages.length === 0, 'no poisoned pages on intact archive');
+      await r.close();
     }
 
     // ---- 2. corrupted diagnostic page -> unreadable marker, hits survive ---
@@ -290,7 +311,7 @@ async function main(): Promise<void> {
       assert(!q.rows.some((x) => x.row === 3), 'row3 below threshold skipped');
     }
 
-    // ---- 7. blob spanning the 1 MiB streaming chunk boundary ---------------
+    // ---- 7. blob spanning several streaming chunk boundaries ---------------
     const f7 = path.join(dir, 'bigblob.lcar');
     {
       const N = 5;
@@ -307,14 +328,124 @@ async function main(): Promise<void> {
       ]);
       const r = await ArchiveReader.open(f7);
       const q = await r.query('svcA', 100);
-      await r.close();
       const byRow = new Map(q.rows.map((x) => [x.row, x]));
       assert(q.rows.length === N, 'all five rows returned');
-      assert(byRow.get(2)!.diag.bytes.equals(big), '2 MiB+ blob reassembled exactly across chunks');
-      assert(byRow.get(0)!.diag.bytes.length === 0 && byRow.get(4)!.diag.bytes.length === 0, 'zero rows stay empty');
-      assert(byRow.get(1)!.diag.bytes.equals(Buffer.from('tiny')), 'small blob before big blob intact');
-      assert(byRow.get(3)!.diag.bytes.equals(Buffer.from([1, 2, 3])), 'small blob after big blob intact');
+      assert((await diagBytes(r, q, 2)).equals(big), '2 MiB+ blob reassembled exactly across chunks');
+      assert(byRow.get(0)!.diag.length === 0 && byRow.get(4)!.diag.length === 0, 'zero rows stay empty');
+      assert((await diagBytes(r, q, 1)).equals(Buffer.from('tiny')), 'small blob before big blob intact');
+      assert((await diagBytes(r, q, 3)).equals(Buffer.from([1, 2, 3])), 'small blob after big blob intact');
       assert(q.poisonedPages.length === 0, 'large intact page has no faults');
+
+      // ---- 8. streaming JSON serializer round-trip -------------------------
+      const jsonText = await resultToString(q, r);
+      assert(
+        jsonText.startsWith('{"service":"svcA","minDurationMs":100,"totalRows":5,"rows":['),
+        'streamed JSON keeps the established shape',
+      );
+      const parsed = JSON.parse(jsonText);
+      assert(parsed.rows.length === N, 'serialized row count preserved');
+      assert(
+        parsed.rows[2].diag.dataBase64 === big.toString('base64'),
+        'streamed base64 reassembles the 2 MiB blob exactly',
+      );
+      assert(
+        parsed.rows[0].diag.dataBase64 === '' && parsed.rows[4].diag.dataBase64 === '',
+        'zero-length values serialize as empty base64 strings',
+      );
+      assert(
+        parsed.rows[1].diag.dataBase64 === Buffer.from('tiny').toString('base64') &&
+          parsed.rows[3].diag.dataBase64 === Buffer.from([1, 2, 3]).toString('base64'),
+        'small values serialize exactly',
+      );
+      assert(
+        parsed.rows.every((x: { diag: { readable: boolean } }) => x.diag.readable === true),
+        'all rows readable in intact serialization',
+      );
+      assert(parsed.skippedRows === 0 && parsed.poisonedPages.length === 0, 'trailing fields intact');
+      await r.close();
+    }
+
+    // ---- 9. serializer marks unreadable rows without a data field ----------
+    {
+      const r = await ArchiveReader.open(f2);
+      const q = await r.query('svcA', 100);
+      const jsonText = await resultToString(q, r);
+      const parsed = JSON.parse(jsonText);
+      assert(
+        parsed.rows.every(
+          (x: { diag: { readable: boolean; dataBase64?: string } }) =>
+            x.diag.readable === false && !('dataBase64' in x.diag),
+        ),
+        'unreadable rows serialize without any data field',
+      );
+      assert(
+        parsed.poisonedPages.length === 1 && parsed.poisonedPages[0].columnId === COLUMN_DIAG,
+        'poisoned page report serialized',
+      );
+      await r.close();
+    }
+
+    // ---- 10. serializer base64 across chunk boundaries and paddings --------
+    const f10 = path.join(dir, 'b64edges.lcar');
+    {
+      // Sizes hit every mod-3 residue and straddle the streaming chunk size.
+      const sizes = [0, 1, 2, 3, 4, 5, 262142, 262143, 262144, 262145];
+      const diagValues = sizes.map((sz, i) => {
+        const b = Buffer.allocUnsafe(sz);
+        let x = (i * 977 + 13) >>> 0;
+        for (let k = 0; k < sz; k++) {
+          x = (Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) + 0x165667b1) >>> 0;
+          b[k] = x & 0xff;
+        }
+        return b;
+      });
+      const N = sizes.length;
+      await writeTinyArchive(f10, N, [
+        {
+          columnId: COLUMN_SERVICE,
+          codec: CODEC_BLOB_TABLE,
+          firstRow: 0,
+          values: Array.from({ length: N }, () => Buffer.from('svcA')),
+        },
+        { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: Array.from({ length: N }, () => 100n) },
+        { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values: diagValues },
+      ]);
+      const r = await ArchiveReader.open(f10);
+      const q = await r.query('svcA', 100);
+      const jsonText = await resultToString(q, r);
+      const parsed = JSON.parse(jsonText);
+      assert(parsed.rows.length === N, 'all edge-size rows serialized');
+      for (let i = 0; i < N; i++) {
+        assert(
+          parsed.rows[i].diag.dataBase64 === diagValues[i].toString('base64'),
+          `row ${i} (${sizes[i]} bytes) streamed base64 matches native encoding`,
+        );
+      }
+      await r.close();
+    }
+
+    // ---- 11. B64StreamEncoder matches native base64 -------------------------
+    {
+      const enc = new B64StreamEncoder(4096);
+      const checkVec = (buf: Buffer): void => {
+        const aligned = buf.length - (buf.length % 3);
+        const parts: Buffer[] = [];
+        if (aligned > 0) parts.push(Buffer.from(enc.encodeAligned(buf.subarray(0, aligned))));
+        if (aligned < buf.length) parts.push(Buffer.from(enc.encodeFinal(buf.subarray(aligned))));
+        assert(
+          Buffer.concat(parts).toString('latin1') === buf.toString('base64'),
+          `encoder matches native for ${buf.length} bytes`,
+        );
+      };
+      for (let len = 1; len <= 9; len++) {
+        const b = Buffer.allocUnsafe(len);
+        for (let i = 0; i < len; i++) b[i] = (len * 31 + i * 7) & 0xff;
+        checkVec(b);
+      }
+      const big1 = Buffer.allocUnsafe(3000);
+      for (let i = 0; i < big1.length; i++) big1[i] = (i * 131 + 5) & 0xff;
+      checkVec(big1);
+      checkVec(Buffer.from([0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0xff]));
     }
 
     console.log(`selftest: ${passed} assertions passed`);

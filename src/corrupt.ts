@@ -2,8 +2,10 @@
  * Produce a corrupted copy of an LCAR archive.
  *
  * The trusted catalog is left untouched. Two targeted byte flips make:
- *   1. the big diagnostic page fail its per-page CRC-32 (its whole column
- *      segment becomes unreadable), and
+ *   1. the big diagnostic page fail its per-page CRC-32 — by flipping the
+ *      LAST byte of another (non-huge) row's value, the worst case where the
+ *      damage sits as far as possible from every returned row — so the whole
+ *      column segment of that page becomes unreadable, and
  *   2. one service page fail, so some rows can no longer be proven to belong
  *      to another service and therefore become "review".
  * Later intact pages remain fully usable, proving page-level isolation.
@@ -16,9 +18,13 @@ export interface CorruptionPlan {
   archive: string;
   output: string;
   bigDiagPageOffset: bigint;
-  bigDiagOffsetTableBytes: number;
+  /** Row inside the big diag page holding the huge value (left untouched). */
+  bigRow: number;
+  /** Row whose final value byte is flipped (a different row on the same page). */
+  victimRow: number;
+  /** Absolute file offset of the flipped byte. */
+  victimFlipOffset: bigint;
   servicePageOffset: bigint;
-  serviceOffsetTableBytes: number;
 }
 
 export async function planCorruption(archive: string, output: string): Promise<CorruptionPlan> {
@@ -35,13 +41,50 @@ export async function planCorruption(archive: string, output: string): Promise<C
     if (!big || !svc) {
       throw new Error('archive needs at least two service pages and one diag page');
     }
+
+    // Read the big page's offset table to locate individual row values.
+    const n = big.entry.rowCount;
+    const tableBytes = 4 * (n + 1);
+    const fh = await open(archive, 'r');
+    let table: Buffer;
+    try {
+      table = Buffer.allocUnsafe(tableBytes);
+      const res = await fh.read(table, 0, tableBytes, Number(big.entry.pageOffset) + FRAME_HEADER_SIZE);
+      if (res.bytesRead !== tableBytes) throw new Error('short read of big page offset table');
+    } finally {
+      await fh.close();
+    }
+    const lenAt = (i: number): number => table.readUInt32LE((i + 1) * 4) - table.readUInt32LE(i * 4);
+
+    // The row with the largest value is the huge one; pick a DIFFERENT row
+    // with a non-empty value and flip its very last byte.
+    let bigRow = 0;
+    for (let i = 1; i < n; i++) if (lenAt(i) > lenAt(bigRow)) bigRow = i;
+    let victim = -1;
+    for (const cand of [bigRow + 1, bigRow - 1]) {
+      if (cand >= 0 && cand < n && cand !== bigRow && lenAt(cand) > 0) {
+        victim = cand;
+        break;
+      }
+    }
+    for (let i = 0; victim === -1 && i < n; i++) {
+      if (i !== bigRow && lenAt(i) > 0) victim = i;
+    }
+    if (victim === -1) throw new Error('no non-empty victim row found on the big diag page');
+
+    const victimFlipOffset =
+      big.entry.pageOffset +
+      BigInt(FRAME_HEADER_SIZE + tableBytes) +
+      BigInt(table.readUInt32LE((victim + 1) * 4) - 1);
+
     return {
       archive,
       output,
       bigDiagPageOffset: big.entry.pageOffset,
-      bigDiagOffsetTableBytes: 4 * (big.entry.rowCount + 1),
+      bigRow: big.entry.firstRow + bigRow,
+      victimRow: big.entry.firstRow + victim,
+      victimFlipOffset,
       servicePageOffset: svc.entry.pageOffset,
-      serviceOffsetTableBytes: 4 * (svc.entry.rowCount + 1),
     };
   } finally {
     await reader.close();
@@ -64,18 +107,27 @@ async function flip(path: string, offset: bigint): Promise<void> {
 export async function corruptArchive(archive: string, output: string): Promise<CorruptionPlan> {
   await copyFile(archive, output);
   const plan = await planCorruption(archive, output);
-  // Flip a byte in the VALUE region (past the offset table) of the big diag
-  // page, so the offset table and zero-length rows stay parseable but the
-  // page payload CRC-32 fails, poisoning the whole column segment.
-  const diagFlip =
-    plan.bigDiagPageOffset + BigInt(FRAME_HEADER_SIZE + plan.bigDiagOffsetTableBytes + 8192);
-  await flip(output, diagFlip);
-  // Service page: flip inside its value region too (past its offset table).
-  await flip(
-    output,
-    plan.servicePageOffset + BigInt(FRAME_HEADER_SIZE + plan.serviceOffsetTableBytes + 64),
-  );
+  // Flip the LAST byte of the victim row's value on the big diag page: the
+  // offset table stays parseable and every other row's bytes are intact, but
+  // the page payload CRC-32 fails, poisoning the whole column segment.
+  await flip(output, plan.victimFlipOffset);
+  // Service page: flip inside its value region (past its offset table).
+  const svcTableBytes = await serviceOffsetTableBytes(archive, plan.servicePageOffset);
+  await flip(output, plan.servicePageOffset + BigInt(FRAME_HEADER_SIZE + svcTableBytes + 64));
   return plan;
+}
+
+async function serviceOffsetTableBytes(archive: string, pageOffset: bigint): Promise<number> {
+  const fh = await open(archive, 'r');
+  try {
+    const hdr = Buffer.allocUnsafe(FRAME_HEADER_SIZE);
+    const res = await fh.read(hdr, 0, FRAME_HEADER_SIZE, Number(pageOffset));
+    if (res.bytesRead !== FRAME_HEADER_SIZE) throw new Error('short read of service frame header');
+    const rowCount = hdr.readUInt32LE(16);
+    return 4 * (rowCount + 1);
+  } finally {
+    await fh.close();
+  }
 }
 
 async function main(): Promise<void> {
@@ -90,7 +142,12 @@ async function main(): Promise<void> {
       {
         output,
         flipped: [
-          { column: 'diag', pageOffset: plan.bigDiagPageOffset.toString() },
+          {
+            column: 'diag',
+            pageOffset: plan.bigDiagPageOffset.toString(),
+            victimRow: plan.victimRow,
+            note: 'last byte of this row\'s value; huge row ' + plan.bigRow + ' untouched',
+          },
           { column: 'service', pageOffset: plan.servicePageOffset.toString() },
         ],
       },
