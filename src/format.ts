@@ -54,6 +54,13 @@ export const COLUMN_DIAG = 2;
 export const CODEC_BLOB_TABLE = 1;
 export const CODEC_INT64_TABLE = 2;
 export const CODEC_CATALOG = 3;
+/**
+ * Compact prefix/tail diagnostic page (column 2 only). Lossless packing for
+ * blob pages whose rows share long prefixes (e.g. four common prefixes with
+ * only the final 256 bytes differing). See packed.ts for the payload layout
+ * and the semantic completeness checks that run after the CRC check.
+ */
+export const CODEC_PACKED_DIAG = 4;
 
 export const COLUMN_NAMES = ['service', 'durationMs', 'diag'] as const;
 export type ColumnId = 0 | 1 | 2;

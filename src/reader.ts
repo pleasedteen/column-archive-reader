@@ -16,6 +16,7 @@ import {
   CODEC_BLOB_TABLE,
   CODEC_CATALOG,
   CODEC_INT64_TABLE,
+  CODEC_PACKED_DIAG,
   FRAME_HEADER_SIZE,
   HEADER_SIZE,
   catalogBodyLength,
@@ -26,6 +27,7 @@ import {
   type FrameHeader,
 } from './format';
 import { CRC_INIT, crc32Buffer, crc32Update } from './crc';
+import { parsePackedPayload, reconstructPackedRow } from './packed';
 
 export interface DiagValue {
   /** Raw diagnostic bytes; always present when readable is true (may be empty). */
@@ -152,8 +154,15 @@ export class ArchiveReader {
           throw new Error('catalog row segment outside [0,totalRows)');
         }
         if (entry.rowCount === 0) throw new Error('zero-row catalog entry');
-        if (entry.codec !== CODEC_BLOB_TABLE && entry.codec !== CODEC_INT64_TABLE) {
+        if (
+          entry.codec !== CODEC_BLOB_TABLE &&
+          entry.codec !== CODEC_INT64_TABLE &&
+          entry.codec !== CODEC_PACKED_DIAG
+        ) {
           throw new Error(`unsupported codec ${entry.codec}`);
+        }
+        if (entry.codec === CODEC_PACKED_DIAG && entry.columnId !== COLUMN_DIAG) {
+          throw new Error('packed prefix/tail codec is only valid for the diag column');
         }
         const hdrBuf = await this.readAt(FRAME_HEADER_SIZE, entry.pageOffset);
         frame = decodeFrameHeader(hdrBuf);
@@ -306,6 +315,32 @@ export class ArchiveReader {
     return this.readAt(seg.frame.payloadLen, seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE));
   }
 
+  /**
+   * Compact prefix/tail diag page (codec 4). The compact payload is only the
+   * deduplicated representation (~16 MiB for the 224 MiB/60k-row workload),
+   * so reading it whole stays far inside the RSS budget. The frame CRC is
+   * checked first, then parsePackedPayload validates every semantic boundary
+   * (including tail completeness). A tail truncation with a repaired CRC is
+   * therefore still reported as a page fault. Only wanted rows are
+   * reconstructed into full original-sized buffers.
+   */
+  private async readPackedDiagPage(
+    seg: Segment,
+    wantedRows: number[],
+  ): Promise<Map<number, Buffer>> {
+    const payload = await this.readPayload(seg);
+    if (crc32Buffer(payload) !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
+    const page = parsePackedPayload(payload, seg.frame.rowCount);
+    const base = seg.entry.firstRow;
+    const out = new Map<number, Buffer>();
+    for (const r of wantedRows) {
+      const i = r - base;
+      if (i < 0 || i >= page.n) throw new Error('wanted row outside packed page segment');
+      out.set(r, reconstructPackedRow(page, i));
+    }
+    return out;
+  }
+
   private static parseBlobPage(payload: Buffer, n: number): Map<number, Buffer> {
     const offsetsBytes = 4 * (n + 1);
     if (offsetsBytes > payload.length) throw new Error('blob page offset table truncated');
@@ -443,18 +478,29 @@ export class ArchiveReader {
         continue;
       }
       try {
-        if (seg.frame.codec !== CODEC_BLOB_TABLE) throw new Error('diag page has wrong codec');
-        if (wanted.length > 0) {
-          // Small pages still go through the same streaming/Crc path so that
-          // every byte of every page is validated exactly once.
-          const extracted = await this.streamBlobPage(seg, wanted, smallBuf);
+        if (seg.frame.codec === CODEC_PACKED_DIAG) {
+          // The parser validates the whole packed page (all rows' boundaries),
+          // so a truncated tail poisons the segment even when few/no rows are
+          // wanted. Only wanted rows are expanded back to their full bytes.
+          const extracted = await this.readPackedDiagPage(seg, wanted);
           for (const [r, value] of extracted) {
             diagBytes.set(r, value);
             diagState[r] = 1;
           }
         } else {
-          // No returned row here: still verify the whole page cheaply.
-          await this.verifyPageOnly(seg, smallBuf);
+          if (seg.frame.codec !== CODEC_BLOB_TABLE) throw new Error('diag page has wrong codec');
+          if (wanted.length > 0) {
+            // Small pages still go through the same streaming/Crc path so that
+            // every byte of every page is validated exactly once.
+            const extracted = await this.streamBlobPage(seg, wanted, smallBuf);
+            for (const [r, value] of extracted) {
+              diagBytes.set(r, value);
+              diagState[r] = 1;
+            }
+          } else {
+            // No returned row here: still verify the whole page cheaply.
+            await this.verifyPageOnly(seg, smallBuf);
+          }
         }
       } catch (err) {
         addFault(seg, (err as Error).message);

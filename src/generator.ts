@@ -65,6 +65,36 @@ export function mulberry32(seed: number): () => number {
   };
 }
 
+export interface DerivedColumns {
+  serviceOf: string[];
+  durationOf: Int32Array;
+}
+
+/**
+ * Derive the deterministic service-name and duration columns. The PRNG
+ * call order is part of the dataset contract (the structured compaction
+ * fixture reuses this so its query hit set matches the default replay).
+ * `rand` is the same stream the caller later uses for page shuffling.
+ */
+export function deriveServiceAndDuration(opts: GenerateOptions, rand: () => number): DerivedColumns {
+  const serviceOf = new Array<string>(opts.rows);
+  const durationOf = new Int32Array(opts.rows);
+
+  // Row 0 is forced: target service, threshold duration (its diagnostic is a
+  // zero-length anchor written by the caller).
+  serviceOf[0] = opts.targetService;
+  durationOf[0] = opts.minDurationMs;
+
+  for (let r = 1; r < opts.rows; r++) {
+    serviceOf[r] = SERVICES[Math.floor(rand() * SERVICES.length)];
+    // ~0.7% of rows are long-running; combined with the 1/8 service share this
+    // yields a few dozen hits for a target-service threshold query.
+    durationOf[r] =
+      rand() < 0.007 ? opts.minDurationMs + Math.floor(rand() * 500) : 1 + Math.floor(rand() * 900);
+  }
+  return { serviceOf, durationOf };
+}
+
 interface PageSpec {
   columnId: number;
   codec: number;
@@ -149,14 +179,11 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
   const rand = mulberry32(opts.seed);
 
   // ---- Pass 1: derive the whole (deterministic) dataset -------------------
-  const serviceOf = new Array<string>(opts.rows);
-  const durationOf = new Int32Array(opts.rows);
+  const { serviceOf, durationOf } = deriveServiceAndDuration(opts, rand);
   const diagSizeOf = new Int32Array(opts.rows);
 
-  // Row 0 is forced: target service, threshold duration, EMPTY diagnostic,
-  // so an empty-but-readable value can be distinguished from "unreadable".
-  serviceOf[0] = opts.targetService;
-  durationOf[0] = opts.minDurationMs;
+  // Row 0's diagnostic is the zero-length anchor (service/duration for row 0
+  // are forced inside deriveServiceAndDuration).
   diagSizeOf[0] = 0;
 
   // The big diagnostic page covers rows 1 .. bigDiagRows (row 0 lives on its
@@ -166,11 +193,6 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
   const bigPageBudget = Math.round((opts.bigPageBytes * bigDiagRows) / BIG_DIAG_ROWS);
 
   for (let r = 1; r < opts.rows; r++) {
-    serviceOf[r] = SERVICES[Math.floor(rand() * SERVICES.length)];
-    // ~0.7% of rows are long-running; combined with the 1/8 service share this
-    // yields a few dozen hits for a target-service threshold query.
-    durationOf[r] =
-      rand() < 0.007 ? opts.minDurationMs + Math.floor(rand() * 500) : 1 + Math.floor(rand() * 900);
     if (r <= bigDiagRows) {
       diagSizeOf[r] = Math.max(1, Math.floor(bigPageBudget / bigDiagRows));
     } else {
