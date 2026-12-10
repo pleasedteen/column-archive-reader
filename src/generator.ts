@@ -51,7 +51,18 @@ const SERVICES = ['billing', 'auth', 'gateway', 'search', 'cart', 'notify', 'rep
 const SERVICE_PAGE_ROWS = 5000;
 const DURATION_PAGE_ROWS = 4000;
 const BIG_DIAG_ROWS = 60_000;
-const SCRATCH_SIZE = 256 * 1024;
+/** Scratch block size used when streaming diagnostic bytes to disk. */
+export const SCRATCH_SIZE = 256 * 1024;
+
+/**
+ * The single row that owns the whole 224 MiB diagnostic value. It deliberately
+ * sits inside a service page whose firstRow is > 0 (rows 5000..9999), so that
+ * page can later be swapped for a same-position foreign page while the row-0
+ * anchor stays untouched.
+ */
+export const GIANT_ROW = 5000;
+/** Service of the giant row: different from the queried target service. */
+export const GIANT_SERVICE = 'auth';
 
 /** Deterministic PRNG (mulberry32). */
 export function mulberry32(seed: number): () => number {
@@ -77,6 +88,7 @@ export interface GenerateSummary extends GenerateOptions {
   file: string;
   bytes: number;
   pages: number;
+  giantRow: number | null;
   bigDiagPage: { firstRow: number; rowCount: number; rawBytes: number };
   smallDiagPage: { firstRow: number; rowCount: number; rawBytes: number };
 }
@@ -179,20 +191,39 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
     }
   }
 
-  // Reconcile the big page (rows 1..bigDiagRows) to exactly bigPageBudget raw
-  // bytes; equal shares plus a remainder assigned to the final big-page row.
-  const payers = Math.max(1, bigDiagRows);
-  const base = Math.floor(bigPageBudget / payers);
-  let assigned = 0;
-  for (let r = 1; r <= bigDiagRows; r++) {
-    diagSizeOf[r] = base;
-    assigned += base;
+  // The giant row, when it fits, absorbs the ENTIRE big-page byte budget: one
+  // 224 MiB diagnostic value living on its own inside a 224 MiB page. It is a
+  // non-target service at/above the threshold, so an intact query skips it at
+  // the service filter; once its service page is replaced by a foreign page it
+  // can no longer be proven foreign and comes back as a review carrying the
+  // full value. Every other big-page row becomes zero-length.
+  const hasGiant = GIANT_ROW > 0 && GIANT_ROW <= bigDiagRows;
+  if (hasGiant) {
+    serviceOf[GIANT_ROW] = GIANT_SERVICE;
+    durationOf[GIANT_ROW] = opts.minDurationMs;
+    for (let r = 1; r <= bigDiagRows; r++) diagSizeOf[r] = 0;
+    diagSizeOf[GIANT_ROW] = bigPageBudget;
   }
-  const remainder = bigPageBudget - assigned;
-  if (remainder < 0) throw new Error('big page reconciliation produced negative size');
-  diagSizeOf[bigDiagRows] += remainder;
+
+  // Reconcile the big page (rows 1..bigDiagRows) to exactly bigPageBudget raw
+  // bytes: the giant row owns it all, otherwise equal shares plus a remainder
+  // assigned to the final big-page row.
   let bigRaw = 0;
   for (let r = 1; r <= bigDiagRows; r++) bigRaw += diagSizeOf[r];
+  if (!hasGiant) {
+    const payers = Math.max(1, bigDiagRows);
+    const base = Math.floor(bigPageBudget / payers);
+    let assigned = 0;
+    for (let r = 1; r <= bigDiagRows; r++) {
+      diagSizeOf[r] = base;
+      assigned += base;
+    }
+    const remainder = bigPageBudget - assigned;
+    if (remainder < 0) throw new Error('big page reconciliation produced negative size');
+    diagSizeOf[bigDiagRows] += remainder;
+    bigRaw = 0;
+    for (let r = 1; r <= bigDiagRows; r++) bigRaw += diagSizeOf[r];
+  }
   if (bigRaw !== bigPageBudget) throw new Error('internal: big page budget mismatch');
   const tailFirst = bigDiagRows + 1;
   let smallRaw = 0;
@@ -341,6 +372,7 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
       file: outPath,
       bytes: totalBytes,
       pages: entries.length,
+      giantRow: hasGiant ? GIANT_ROW : null,
       bigDiagPage: { firstRow: 1, rowCount: bigDiagRows, rawBytes: bigRaw },
       smallDiagPage: {
         firstRow: tailFirst,
@@ -372,7 +404,14 @@ function buildBlobPayload(n: number, valueAt: (i: number) => Buffer): Buffer {
  * safe, NULs included) and are reproducible from (row, size, seed) without
  * storing the 224 MiB anywhere. `offset` continues a blob across chunks.
  */
-function fillDiag(scratch: Buffer, take: number, row: number, size: number, seed: number, offset: number): void {
+export function fillDiag(
+  scratch: Buffer,
+  take: number,
+  row: number,
+  size: number,
+  seed: number,
+  offset: number,
+): void {
   let x = (Math.imul(row + 1, 0x9e3779b9) ^ Math.imul(seed, 0x85ebca6b) ^ Math.imul(size + 7, 0xc2b2ae35)) >>> 0;
   for (let i = 0; i < take; i++) {
     const pos = offset + i;

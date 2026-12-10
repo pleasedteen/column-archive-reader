@@ -1,10 +1,12 @@
 /**
- * One-shot query entry point. Runs a single query, prints the JSON result on
- * stdout (diagnostic bytes as base64) and peak RSS on stderr, then exits.
+ * One-shot query entry point. Runs a single query, streams the JSON result on
+ * stdout (diagnostic bytes base64-encoded in bounded windows, so a 224 MiB
+ * value never materializes) and prints peak RSS on stderr, then exits.
  * Spawning a fresh process per query is what makes the 160 MiB peak-RSS
  * guarantee independently measurable.
  */
 import { readFileSync } from 'node:fs';
+import type { StreamSink } from './reader';
 import { ArchiveReader, type QueryResult } from './reader';
 
 export interface CliParams {
@@ -59,12 +61,29 @@ export function currentRssKiB(): number {
   return Number(m[1]);
 }
 
+/** Back-pressured stdout sink: never buffers an unbounded answer in memory. */
+export function stdoutSink(): StreamSink {
+  const stdout = process.stdout;
+  return {
+    write(chunk: string | Buffer): Promise<void> {
+      return new Promise((resolve, reject) => {
+        // Attach at most one error listener for the lifetime of the stream;
+        // re-adding one per write would trip the EventEmitter leak warning.
+        const onError = (err: Error): void => reject(err);
+        if (!stdout.listenerCount('error')) stdout.on('error', onError);
+        if (stdout.write(chunk)) resolve();
+        else stdout.once('drain', () => resolve());
+      });
+    },
+  };
+}
+
 async function main(): Promise<void> {
   const params = parseArgs(process.argv);
   const reader = await ArchiveReader.open(params.archive);
   try {
-    const result = await reader.query(params.service, params.minDurationMs);
-    process.stdout.write(resultToJson(result) + '\n');
+    await reader.streamQueryJson(params.service, params.minDurationMs, stdoutSink());
+    process.stdout.write('\n');
     process.stderr.write(`peakRssKiB=${currentRssKiB()}\n`);
   } finally {
     await reader.close();

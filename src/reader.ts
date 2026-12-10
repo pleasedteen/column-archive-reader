@@ -7,6 +7,19 @@
  *  - For blob pages only the rows the current query needs are copied out,
  *    and only the rows that survive service/duration filtering are kept.
  *  - A single reusable chunk buffer is shared by every page in a query.
+ *
+ * Two output drivers share one query plan:
+ *  - `query()`            materializes every row (small archives / selftest);
+ *  - `streamQueryJson()`  emits the whole JSON answer through a back-pressured
+ *                         sink, base64-encoding diagnostic bytes in 1 MiB
+ *                         windows so a single 224 MiB diagnostic never lands
+ *                         in memory as a whole.
+ *
+ * Trust rule: the catalog is the only source of truth. A page whose frame
+ * header carries a payload CRC-32 that disagrees with the catalog entry is a
+ * foreign page (e.g. a same-position page mixed in from another archive that
+ * is perfectly self-consistent on its own) and poisons the whole segment,
+ * even though every check internal to that frame would pass.
  */
 import { open, type FileHandle } from 'node:fs/promises';
 import {
@@ -59,6 +72,11 @@ export interface QueryResult {
   poisonedPages: PageFault[];
 }
 
+/** Back-pressured byte sink used by the streaming JSON driver. */
+export interface StreamSink {
+  write(chunk: string | Buffer): Promise<void>;
+}
+
 interface Segment {
   entry: CatalogEntry;
   frame: FrameHeader;
@@ -88,7 +106,136 @@ class SortedWanted {
 }
 
 const STREAM_CHUNK = 1 * 1024 * 1024;
+/**
+ * Base64 is flushed to the sink in this many bytes rather than as a whole
+ * 1.33 MiB chunk. Keeping each pending write small bounds the bytes that can
+ * accumulate inside the HTTP/socket layer while a slow client applies
+ * back-pressure, which is what keeps the long-running service's RSS down.
+ */
+const SINK_WRITE = 16 * 1024;
 const EMPTY_BUF = Buffer.alloc(0);
+
+/**
+ * Streaming base64 encoder. At most two raw bytes are carried between feeds,
+ * so a 224 MiB value is encoded window by window without being assembled.
+ */
+class Base64Writer {
+  private static readonly ALPHABET =
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  // One STREAM_CHUNK of input (plus at most two carried bytes) produces at most
+  // this many base64 chars; the buffer is sized so a full feed never leaves a
+  // partially filled quad that a later feed could overwrite.
+  private static readonly OUT_CAPACITY = 4 * Math.ceil((STREAM_CHUNK + 2) / 3);
+  private readonly carry: number[] = [];
+  private readonly out: Buffer;
+  private outPos = 0;
+
+  constructor(private readonly sink: StreamSink) {
+    this.out = Buffer.allocUnsafe(Base64Writer.OUT_CAPACITY);
+  }
+
+  private async emit(): Promise<void> {
+    // Hand bytes to the sink in small, copied slices: the sink consumes
+    // asynchronously while this buffer keeps being refilled in place, and
+    // small writes limit in-flight buffering behind a slow HTTP client.
+    let pos = 0;
+    while (pos < this.outPos) {
+      const take = Math.min(SINK_WRITE, this.outPos - pos);
+      await this.sink.write(Buffer.from(this.out.subarray(pos, pos + take)));
+      pos += take;
+    }
+    this.outPos = 0;
+  }
+
+  /** Start a fresh independent value: no bytes may leak across rows. */
+  reset(): void {
+    this.carry.length = 0;
+    this.outPos = 0;
+  }
+
+  async feed(buf: Buffer): Promise<void> {
+    let inPos = 0;
+    const out = this.out;
+    const putQuad = async (a: number, b: number, c: number): Promise<void> => {
+      // Make room BEFORE writing so a quad can never run past the buffer.
+      if (this.outPos + 4 > out.length) await this.emit();
+      out[this.outPos++] = Base64Writer.ALPHABET.charCodeAt(a >> 2);
+      out[this.outPos++] = Base64Writer.ALPHABET.charCodeAt(((a & 3) << 4) | (b >> 4));
+      out[this.outPos++] = Base64Writer.ALPHABET.charCodeAt(((b & 15) << 2) | (c >> 6));
+      out[this.outPos++] = Base64Writer.ALPHABET.charCodeAt(c & 63);
+    };
+    // Drain bytes left over from the previous feed first.
+    while (this.carry.length > 0 && inPos < buf.length) {
+      this.carry.push(buf[inPos++]);
+      if (this.carry.length === 3) {
+        const [a, b, c] = this.carry;
+        await putQuad(a, b, c);
+        this.carry.length = 0;
+      }
+    }
+    const limit = buf.length - 2;
+    while (inPos < limit) {
+      const a = buf[inPos++];
+      const b = buf[inPos++];
+      const c = buf[inPos++];
+      await putQuad(a, b, c);
+    }
+    while (inPos < buf.length) this.carry.push(buf[inPos++]);
+  }
+
+  async flush(): Promise<void> {
+    // Complete quads in the main buffer must leave BEFORE the trailing
+    // partial group, otherwise the base64 order would be scrambled.
+    await this.emit();
+    if (this.carry.length > 0) {
+      const [a, b, c] = [this.carry[0] ?? 0, this.carry[1] ?? 0, this.carry[2] ?? 0];
+      const tail =
+        Base64Writer.ALPHABET[a >> 2] +
+        Base64Writer.ALPHABET[((a & 3) << 4) | (b >> 4)] +
+        (this.carry.length >= 2 ? Base64Writer.ALPHABET[(b & 15) << 2] : '=') +
+        (this.carry.length >= 3 ? Base64Writer.ALPHABET[c & 63] : '=');
+      this.carry.length = 0;
+      await this.sink.write(tail);
+    }
+  }
+}
+
+/** Structured, order-preserving JSON writer that never buffers a whole answer. */
+class JsonStreamWriter {
+  private readonly b64: Base64Writer;
+  constructor(private readonly sink: StreamSink) {
+    this.b64 = new Base64Writer(sink);
+  }
+  raw(text: string): Promise<void> {
+    return this.sink.write(text);
+  }
+  jsonString(value: string): Promise<void> {
+    return this.sink.write(JSON.stringify(value));
+  }
+  feedBase64(buf: Buffer): Promise<void> {
+    return this.b64.feed(buf);
+  }
+  resetBase64(): void {
+    this.b64.reset();
+  }
+  flushBase64(): Promise<void> {
+    return this.b64.flush();
+  }
+}
+
+interface QueryPlan {
+  totalRows: number;
+  segments: Segment[][];
+  returned: number[];
+  skippedRows: number;
+  serviceStatus: Uint8Array; // 0 unknown, 1 match, 2 no-match, 3 unreadable
+  durationStatus: Uint8Array; // 0 unknown, 1 ge threshold, 2 below, 3 unreadable
+  serviceNames: Map<number, string>;
+  durations: Map<number, number>;
+  faults: PageFault[];
+  /** Diag segment index covering each row, or -1 when the catalog has a gap. */
+  diagSegmentOf: Int32Array;
+}
 
 export class ArchiveReader {
   private constructor(private readonly fh: FileHandle) {}
@@ -129,7 +276,8 @@ export class ArchiveReader {
     const entryCount = catBody.readUInt32LE(0);
     if (catBody.length !== catalogBodyLength(entryCount)) {
       throw new Error('catalog length mismatch');
-    }    const entries = decodeCatalogEntries(catBody.subarray(4), entryCount);
+    }
+    const entries = decodeCatalogEntries(catBody.subarray(4), entryCount);
     const fileSize = (await this.fh.stat()).size;
 
     const segments: Segment[][] = [[], [], []];
@@ -165,6 +313,11 @@ export class ArchiveReader {
         }
         if (BigInt(FRAME_HEADER_SIZE + frame.payloadLen) !== entry.pageLength) {
           throw new Error('value boundary does not match catalog page bounds');
+        }
+        // The trusted catalog pins the payload CRC. A self-consistent frame
+        // from another archive fails exactly here and poisons the segment.
+        if ((frame.frameCrc32 >>> 0) !== (entry.pageCrc32 >>> 0)) {
+          throw new Error('frame payload CRC-32 does not match the trusted catalog entry');
         }
       } catch (err) {
         ok = false;
@@ -202,23 +355,7 @@ export class ArchiveReader {
     if (wanted.size === 0) return out;
 
     const n = seg.frame.rowCount;
-    const offsetsBytes = 4 * (n + 1);
-    if (offsetsBytes > seg.frame.payloadLen) throw new Error('blob page offset table truncated');
-    const offsets = await this.readAt(offsetsBytes, seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE));
-    const valuesLen = seg.frame.payloadLen - offsetsBytes;
-
-    // Boundary validation: strictly non-decreasing offsets ending at values region length.
-    let prev = 0;
-    for (let i = 0; i <= n; i++) {
-      const v = offsets.readUInt32LE(i * 4);
-      if (v < prev || v > valuesLen) {
-        throw new Error('blob value boundary exceeds page bounds or offsets not monotonic');
-      }
-      prev = v;
-    }
-    if (prev !== valuesLen) throw new Error('blob offset table end does not match page value boundary');
-
-    const valuesBase = seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE + offsetsBytes);
+    const { offsets, valuesLen, valuesBase } = await this.readBlobOffsets(seg, n);
     let crc = CRC_INIT;
     crc = crc32Update(crc, offsets); // CRC covers the whole payload, offsets included
 
@@ -297,13 +434,40 @@ export class ArchiveReader {
 
     // Drain the remainder so every payload byte is checksummed exactly once.
     while (consumed < valuesLen) await ensureWindow();
-    if (crc !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
+    if ((crc >>> 0) !== (seg.entry.pageCrc32 >>> 0)) throw new Error('page CRC-32 mismatch');
     return out;
   }
 
   /** Small-pages path: read the full payload (still bounded, pages are small). */
   private async readPayload(seg: Segment): Promise<Buffer> {
     return this.readAt(seg.frame.payloadLen, seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE));
+  }
+
+  /** Read and validate a blob page's offset table; locate its value region. */
+  private async readBlobOffsets(
+    seg: Segment,
+    n: number,
+  ): Promise<{ offsets: Buffer; valuesLen: number; valuesBase: bigint }> {
+    const offsetsBytes = 4 * (n + 1);
+    if (offsetsBytes > seg.frame.payloadLen) throw new Error('blob page offset table truncated');
+    const offsets = await this.readAt(
+      offsetsBytes,
+      seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE),
+    );
+    const valuesLen = seg.frame.payloadLen - offsetsBytes;
+
+    // Boundary validation: strictly non-decreasing offsets ending at values region length.
+    let prev = 0;
+    for (let i = 0; i <= n; i++) {
+      const v = offsets.readUInt32LE(i * 4);
+      if (v < prev || v > valuesLen) {
+        throw new Error('blob value boundary exceeds page bounds or offsets not monotonic');
+      }
+      prev = v;
+    }
+    if (prev !== valuesLen) throw new Error('blob offset table end does not match page value boundary');
+    const valuesBase = seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE + offsetsBytes);
+    return { offsets, valuesLen, valuesBase };
   }
 
   private static parseBlobPage(payload: Buffer, n: number): Map<number, Buffer> {
@@ -330,11 +494,15 @@ export class ArchiveReader {
     return out;
   }
 
-  async query(service: string, minDurationMs: number): Promise<QueryResult> {
+  /**
+   * Phase one of a query: resolve the small service/duration columns and decide
+   * hit / review / skip for every row. Diagnostic pages are not touched here.
+   */
+  private async planQuery(service: string, minDurationMs: number): Promise<QueryPlan> {
     const { totalRows, segments } = await this.loadCatalog();
-    const poisoned: PageFault[] = [];
+    const faults: PageFault[] = [];
     const addFault = (seg: Segment, reason: string): void => {
-      poisoned.push({
+      faults.push({
         columnId: seg.entry.columnId,
         firstRow: seg.entry.firstRow,
         rowCount: seg.entry.rowCount,
@@ -348,8 +516,6 @@ export class ArchiveReader {
     const serviceNames = new Map<number, string>();
     const durations = new Map<number, number>();
 
-    const smallBuf = Buffer.allocUnsafe(STREAM_CHUNK);
-
     // ---- Column 0: service names -------------------------------------------
     for (const seg of segments[COLUMN_SERVICE]) {
       const base = seg.entry.firstRow;
@@ -360,7 +526,9 @@ export class ArchiveReader {
       }
       try {
         const payload = await this.readPayload(seg);
-        if (crc32Buffer(payload) !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
+        if ((crc32Buffer(payload) >>> 0) !== (seg.entry.pageCrc32 >>> 0)) {
+          throw new Error('page CRC-32 mismatch');
+        }
         const blobs = ArchiveReader.parseBlobPage(payload, seg.frame.rowCount);
         for (let i = 0; i < seg.frame.rowCount; i++) {
           const name = blobs.get(i)!.toString('utf8');
@@ -403,7 +571,9 @@ export class ArchiveReader {
         const need = 8 * n;
         if (need > seg.frame.payloadLen) throw new Error('duration values truncated');
         const payload = await this.readPayload(seg);
-        if (crc32Buffer(payload) !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
+        if ((crc32Buffer(payload) >>> 0) !== (seg.entry.pageCrc32 >>> 0)) {
+          throw new Error('page CRC-32 mismatch');
+        }
         if (payload.length !== need) throw new Error('duration payload boundary mismatch');
         const view = new DataView(payload.buffer, payload.byteOffset, payload.length);
         const wanted = new Set(durationWanted(seg));
@@ -427,52 +597,94 @@ export class ArchiveReader {
       else returned.push(r);
     }
 
-    // ---- Column 2: diagnostics, streamed, only returned rows ---------------
-    const rows: QueryRow[] = new Array(returned.length);
-    const diagState = new Uint8Array(totalRows); // 0 unknown, 1 readable, 3 unreadable
+    // Map every row to the diagnostic segment covering it (catalog order).
+    const diagSegmentOf = new Int32Array(totalRows).fill(-1);
+    segments[COLUMN_DIAG].forEach((seg, idx) => {
+      const end = seg.entry.firstRow + seg.entry.rowCount;
+      for (let r = seg.entry.firstRow; r < end; r++) diagSegmentOf[r] = idx;
+    });
+
+    return {
+      totalRows,
+      segments,
+      returned,
+      skippedRows,
+      serviceStatus,
+      durationStatus,
+      serviceNames,
+      durations,
+      faults,
+      diagSegmentOf,
+    };
+  }
+
+  private static classify(plan: QueryPlan, r: number): RowClass {
+    return plan.serviceStatus[r] === 1 && plan.durationStatus[r] === 1 ? 'hit' : 'review';
+  }
+
+  private static serviceNameOf(plan: QueryPlan, r: number): string | null {
+    const svc = plan.serviceStatus[r];
+    return svc === 1 || svc === 2 ? (plan.serviceNames.get(r) ?? null) : null;
+  }
+
+  private static durationOf(plan: QueryPlan, r: number): number | null {
+    const dur = plan.durationStatus[r];
+    return dur === 1 || dur === 2 ? (plan.durations.get(r) ?? null) : null;
+  }
+
+  /** Materialized query used on small archives; mirrors the streaming answer. */
+  async query(service: string, minDurationMs: number): Promise<QueryResult> {
+    const plan = await this.planQuery(service, minDurationMs);
+    const chunk = Buffer.allocUnsafe(STREAM_CHUNK);
+    const diagState = new Uint8Array(plan.totalRows); // 0 unknown, 1 readable, 3 unreadable
     const diagBytes = new Map<number, Buffer>();
 
-    for (const seg of segments[COLUMN_DIAG]) {
+    for (const seg of plan.segments[COLUMN_DIAG]) {
       const base = seg.entry.firstRow;
       const n = seg.frame.rowCount;
       const end = base + n;
-      const wanted = returned.filter((r) => r >= base && r < end);
+      const wanted = plan.returned.filter((r) => r >= base && r < end);
       if (!seg.ok) {
-        addFault(seg, seg.faultReason ?? 'catalog validation failed');
+        plan.faults.push({
+          columnId: seg.entry.columnId,
+          firstRow: base,
+          rowCount: n,
+          reason: seg.faultReason ?? 'catalog validation failed',
+        });
         for (const r of wanted) diagState[r] = 3;
         continue;
       }
       try {
         if (seg.frame.codec !== CODEC_BLOB_TABLE) throw new Error('diag page has wrong codec');
         if (wanted.length > 0) {
-          // Small pages still go through the same streaming/Crc path so that
-          // every byte of every page is validated exactly once.
-          const extracted = await this.streamBlobPage(seg, wanted, smallBuf);
+          const extracted = await this.streamBlobPage(seg, wanted, chunk);
           for (const [r, value] of extracted) {
             diagBytes.set(r, value);
             diagState[r] = 1;
           }
         } else {
           // No returned row here: still verify the whole page cheaply.
-          await this.verifyPageOnly(seg, smallBuf);
+          await this.verifyPageOnly(seg, chunk);
         }
       } catch (err) {
-        addFault(seg, (err as Error).message);
+        plan.faults.push({
+          columnId: seg.entry.columnId,
+          firstRow: base,
+          rowCount: n,
+          reason: (err as Error).message,
+        });
         for (const r of wanted) diagState[r] = 3;
       }
     }
 
-    returned.sort((a, b) => a - b);
-    for (let k = 0; k < returned.length; k++) {
-      const r = returned[k];
-      const svc = serviceStatus[r];
-      const dur = durationStatus[r];
-      const cls: RowClass = svc === 1 && dur === 1 ? 'hit' : 'review';
+    const rows: QueryRow[] = new Array(plan.returned.length);
+    for (let k = 0; k < plan.returned.length; k++) {
+      const r = plan.returned[k];
       rows[k] = {
         row: r,
-        class: cls,
-        serviceName: svc === 1 || svc === 2 ? (serviceNames.get(r) ?? null) : null,
-        durationMs: dur === 1 || dur === 2 ? (durations.get(r) ?? null) : null,
+        class: ArchiveReader.classify(plan, r),
+        serviceName: ArchiveReader.serviceNameOf(plan, r),
+        durationMs: ArchiveReader.durationOf(plan, r),
         diag:
           diagState[r] === 1
             ? { bytes: diagBytes.get(r) ?? EMPTY_BUF, readable: true }
@@ -480,16 +692,151 @@ export class ArchiveReader {
       };
     }
 
-    // Deduplicate poisoned page reports (same segment can be touched once).
+    return {
+      service,
+      minDurationMs,
+      totalRows: plan.totalRows,
+      rows,
+      skippedRows: plan.skippedRows,
+      poisonedPages: ArchiveReader.dedupFaults(plan.faults),
+    };
+  }
+
+  /**
+   * Streaming query: the full JSON answer is emitted through `sink` in original
+   * row order. A diagnostic value is checksummed first (whole-page pass) and
+   * only then re-read in 1 MiB windows straight into base64, so even a single
+   * 224 MiB value never coexists as raw bytes and base64 text in memory.
+   */
+  async streamQueryJson(
+    service: string,
+    minDurationMs: number,
+    sink: StreamSink,
+  ): Promise<void> {
+    const plan = await this.planQuery(service, minDurationMs);
+    const w = new JsonStreamWriter(sink);
+    const chunk = Buffer.allocUnsafe(STREAM_CHUNK);
+
+    await w.raw('{"service":');
+    await w.jsonString(service);
+    await w.raw(`,"minDurationMs":${minDurationMs},"totalRows":${plan.totalRows},"skippedRows":${plan.skippedRows},"rows":[`);
+
+    // Group returned rows per diagnostic segment while preserving global order.
+    const wantedBySeg: number[][] = plan.segments[COLUMN_DIAG].map(() => []);
+    const uncovered: number[] = [];
+    for (const r of plan.returned) {
+      const idx = plan.diagSegmentOf[r];
+      if (idx < 0) uncovered.push(r);
+      else wantedBySeg[idx].push(r);
+    }
+
+    let rowEmitted = 0;
+    const comma = async (): Promise<void> => {
+      if (rowEmitted > 0) await w.raw(',');
+    };
+
+    const emitRowHeader = async (r: number): Promise<void> => {
+      await comma();
+      rowEmitted++;
+      await w.raw(
+        `{"row":${r},"class":${JSON.stringify(ArchiveReader.classify(plan, r))},"serviceName":${JSON.stringify(
+          ArchiveReader.serviceNameOf(plan, r),
+        )},"durationMs":${String(ArchiveReader.durationOf(plan, r))},"diag":`,
+      );
+    };
+
+    for (let segIdx = 0; segIdx < plan.segments[COLUMN_DIAG].length; segIdx++) {
+      const seg = plan.segments[COLUMN_DIAG][segIdx];
+      const wanted = wantedBySeg[segIdx];
+      if (wanted.length === 0) continue;
+      const base = seg.entry.firstRow;
+      const n = seg.frame.rowCount;
+
+      let readable = seg.ok;
+      if (seg.ok) {
+        try {
+          if (seg.frame.codec !== CODEC_BLOB_TABLE) throw new Error('diag page has wrong codec');
+          await this.verifyPageOnly(seg, chunk);
+        } catch (err) {
+          readable = false;
+          plan.faults.push({
+            columnId: seg.entry.columnId,
+            firstRow: base,
+            rowCount: n,
+            reason: (err as Error).message,
+          });
+        }
+      } else {
+        plan.faults.push({
+          columnId: seg.entry.columnId,
+          firstRow: base,
+          rowCount: n,
+          reason: seg.faultReason ?? 'catalog validation failed',
+        });
+      }
+
+      if (!readable) {
+        for (const r of wanted) {
+          await emitRowHeader(r);
+          await w.raw('{"readable":false}}');
+        }
+        continue;
+      }
+
+      const { offsets, valuesLen, valuesBase } = await this.readBlobOffsets(seg, n);
+      for (const r of wanted) {
+        const local = r - base;
+        const start = offsets.readUInt32LE(local * 4);
+        const end = offsets.readUInt32LE((local + 1) * 4);
+        if (start > end || end > valuesLen) throw new Error('blob value range outside page');
+        await emitRowHeader(r);
+        await w.raw('{"readable":true,"dataBase64":"');
+        // Each value is an independent base64 stream; reset encoder state so
+        // bytes from the previous row can never bleed into this one. Sparse,
+        // forward-only re-read of just this value; zero-length rows need no
+        // I/O and serialize as an empty base64 string.
+        w.resetBase64();
+        let pos = start;
+        while (pos < end) {
+          const take = Math.min(STREAM_CHUNK, end - pos);
+          const res = await this.fh.read(chunk, 0, take, valuesBase + BigInt(pos));
+          if (res.bytesRead !== take) throw new Error('blob value region truncated');
+          await w.feedBase64(chunk.subarray(0, take));
+          pos += take;
+        }
+        await w.flushBase64();
+        await w.raw('"}}'); // close diag object, then the row object
+      }
+    }
+
+    // Rows whose row range no catalog diag segment covers stay undecidable.
+    for (const r of uncovered) {
+      await emitRowHeader(r);
+      await w.raw('{"readable":false}}');
+    }
+
+    const poisoned = ArchiveReader.dedupFaults(plan.faults);
+    await w.raw('],"poisonedPages":[');
+    for (let i = 0; i < poisoned.length; i++) {
+      const p = poisoned[i];
+      if (i > 0) await w.raw(',');
+      await w.raw(
+        `{"columnId":${p.columnId},"firstRow":${p.firstRow},"rowCount":${p.rowCount},"reason":${JSON.stringify(
+          p.reason,
+        )}}`,
+      );
+    }
+    await w.raw(']}');
+  }
+
+  private static dedupFaults(faults: PageFault[]): PageFault[] {
     const seen = new Set<string>();
-    const poisonedPages = poisoned.filter((p) => {
+    return faults.filter((p) => {
       const key = `${p.columnId}:${p.firstRow}:${p.rowCount}`;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     });
-
-    return { service, minDurationMs, totalRows, rows, skippedRows, poisonedPages };
   }
 
   /** Checksum an unneeded page without retaining any of its bytes. */
@@ -505,6 +852,6 @@ export class ArchiveReader {
       remaining -= want;
       offset += BigInt(want);
     }
-    if (crc !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
+    if ((crc >>> 0) !== (seg.entry.pageCrc32 >>> 0)) throw new Error('page CRC-32 mismatch');
   }
 }

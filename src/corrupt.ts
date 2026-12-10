@@ -1,98 +1,173 @@
 /**
- * Produce a corrupted copy of an LCAR archive.
+ * Build a "foreign page" copy of an LCAR archive.
  *
- * The trusted catalog is left untouched. Two targeted byte flips make:
- *   1. the big diagnostic page fail its per-page CRC-32 (its whole column
- *      segment becomes unreadable), and
- *   2. one service page fail, so some rows can no longer be proven to belong
- *      to another service and therefore become "review".
- * Later intact pages remain fully usable, proving page-level isolation.
+ * The trusted catalog is left untouched. Exactly one service page is replaced
+ * in place by a FOREIGN page:
+ *   - same column/codec/row segment/payload length/frame bounds, so every
+ *     check internal to the frame passes and the frame carries a correct
+ *     CRC-32 of its own payload;
+ *   - but the service-name values differ, so the frame's CRC disagrees with
+ *     the catalog's pinned pageCrc32.
+ *
+ * This models a same-position page mixed in from another archive during
+ * reconciliation. The reader must distrust the whole segment even though the
+ * page validates on its own: every covered service name becomes unreadable,
+ * the rows can no longer be proven foreign, and rows that an intact query
+ * would have skipped come back as "review" — including the single 224 MiB
+ * diagnostic row, which then has to be returned in full.
+ *
+ * Diagnostic pages are never touched: the large value stays fully readable,
+ * which is what makes the bounded-memory streaming delivery observable.
  */
 import { copyFile, open } from 'node:fs/promises';
-import { COLUMN_DIAG, COLUMN_SERVICE, FRAME_HEADER_SIZE } from './format';
+import { COLUMN_SERVICE, FRAME_HEADER_SIZE, encodeFrameHeader } from './format';
+import { crc32Buffer } from './crc';
 import { ArchiveReader } from './reader';
+import { GIANT_ROW } from './generator';
 
-export interface CorruptionPlan {
+export interface ForeignPagePlan {
   archive: string;
   output: string;
-  bigDiagPageOffset: bigint;
-  bigDiagOffsetTableBytes: number;
   servicePageOffset: bigint;
-  serviceOffsetTableBytes: number;
+  firstRow: number;
+  rowCount: number;
 }
 
-export async function planCorruption(archive: string, output: string): Promise<CorruptionPlan> {
+export async function planForeignServicePage(
+  archive: string,
+  output: string,
+): Promise<ForeignPagePlan> {
   const reader = await ArchiveReader.open(archive);
   try {
     const { segments } = await reader.loadCatalog();
-    const diag = segments[COLUMN_DIAG];
-    const big = diag
-      .slice()
-      .sort((a, b) => Number(b.entry.pageLength - a.entry.pageLength))[0];
-    // Never touch the service page covering row 0: row 0 is the zero-length
-    // diagnostic anchor and must stay fully service-readable in both rounds.
-    const svc = segments[COLUMN_SERVICE].find((s) => s.entry.firstRow > 0);
-    if (!big || !svc) {
-      throw new Error('archive needs at least two service pages and one diag page');
-    }
+    // Prefer the page covering the giant row; never the row-0 anchor page.
+    const target =
+      segments[COLUMN_SERVICE].find((s) => GIANT_ROW >= s.entry.firstRow && GIANT_ROW < s.entry.firstRow + s.entry.rowCount) ??
+      segments[COLUMN_SERVICE].find((s) => s.entry.firstRow > 0);
+    if (!target) throw new Error('archive needs at least two service pages to mix in a foreign one');
     return {
       archive,
       output,
-      bigDiagPageOffset: big.entry.pageOffset,
-      bigDiagOffsetTableBytes: 4 * (big.entry.rowCount + 1),
-      servicePageOffset: svc.entry.pageOffset,
-      serviceOffsetTableBytes: 4 * (svc.entry.rowCount + 1),
+      servicePageOffset: target.entry.pageOffset,
+      firstRow: target.entry.firstRow,
+      rowCount: target.entry.rowCount,
     };
   } finally {
     await reader.close();
   }
 }
 
-async function flip(path: string, offset: bigint): Promise<void> {
-  const fh = await open(path, 'r+');
+/**
+ * Deterministically rewrite EVERY non-empty blob value while preserving its
+ * length (hence the offset table and payload length are unchanged). Rotating
+ * equal-length values alone is a no-op when a page holds repeated identical
+ * names, so each value is additionally XOR-masked byte-for-byte until it
+ * actually differs. Zero-length values stay zero-length.
+ */
+function rewriteValues(values: Buffer[]): void {
+  const byLength = new Map<number, number[]>();
+  values.forEach((v, i) => {
+    const list = byLength.get(v.length);
+    if (list) list.push(i);
+    else byLength.set(v.length, [i]);
+  });
+  const rotated = new Map<number, Buffer>();
+  for (const indices of byLength.values()) {
+    for (let k = 0; k < indices.length; k++) {
+      const from = indices[(k + 1) % indices.length];
+      rotated.set(indices[k], Buffer.from(values[from]));
+    }
+  }
+  rotated.forEach((v, i) => {
+    const original = values[i];
+    let mask = 0x5a;
+    while (v.length > 0 && v.equals(original)) {
+      v[0] = (v[0] ^ mask) & 0xff;
+      mask = (mask + 1) & 0xff;
+      if (mask === 0) mask = 1; // guarantee forward progress
+    }
+    values[i] = v;
+  });
+}
+
+export async function mixForeignServicePage(
+  archive: string,
+  output: string,
+): Promise<ForeignPagePlan> {
+  await copyFile(archive, output);
+  const plan = await planForeignServicePage(archive, output);
+
+  const fh = await open(output, 'r+');
   try {
-    const buf = Buffer.alloc(1);
-    const res = await fh.read(buf, 0, 1, Number(offset));
-    if (res.bytesRead !== 1) throw new Error(`short read at ${offset}`);
-    buf[0] ^= 0xff;
-    await fh.write(buf, 0, 1, Number(offset));
+    const payloadOffset = plan.servicePageOffset + BigInt(FRAME_HEADER_SIZE);
+    // Service pages are small; reading the payload whole is bounded.
+    const reader = await ArchiveReader.open(output);
+    let payloadLen = 0;
+    let codec = 0;
+    try {
+      const { segments } = await reader.loadCatalog();
+      const seg = segments[COLUMN_SERVICE].find(
+        (s) => s.entry.pageOffset === plan.servicePageOffset,
+      );
+      if (!seg) throw new Error('foreign target page vanished from catalog');
+      payloadLen = seg.frame.payloadLen;
+      codec = seg.frame.codec;
+    } finally {
+      await reader.close();
+    }
+
+    const payload = Buffer.allocUnsafe(payloadLen);
+    const res = await fh.read(payload, 0, payloadLen, payloadOffset);
+    if (res.bytesRead !== payloadLen) throw new Error('short read of foreign target payload');
+
+    const n = plan.rowCount;
+    const tableBytes = 4 * (n + 1);
+    if (tableBytes > payload.length) throw new Error('service page offset table truncated');
+    const values: Buffer[] = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const s = payload.readUInt32LE(i * 4);
+      const e = payload.readUInt32LE((i + 1) * 4);
+      values[i] = Buffer.from(payload.subarray(tableBytes + s, tableBytes + e));
+    }
+    rewriteValues(values);
+
+    const rebuilt = Buffer.allocUnsafe(payload.length);
+    payload.copy(rebuilt, 0, 0, tableBytes); // identical offset table
+    let off = 0;
+    for (let i = 0; i < n; i++) {
+      if (payload.readUInt32LE(i * 4) !== off) throw new Error('internal: offset table drift');
+      values[i].copy(rebuilt, tableBytes + off);
+      off += values[i].length;
+    }
+    if (off !== payload.length - tableBytes) throw new Error('internal: rewritten payload changed length');
+
+    const newCrc = crc32Buffer(rebuilt);
+    const frameHdr = Buffer.alloc(FRAME_HEADER_SIZE);
+    encodeFrameHeader(frameHdr, COLUMN_SERVICE, codec, plan.firstRow, n, payloadLen, newCrc);
+    await fh.write(frameHdr, 0, FRAME_HEADER_SIZE, Number(plan.servicePageOffset));
+    await fh.write(rebuilt, 0, payloadLen, Number(payloadOffset));
   } finally {
     await fh.close();
   }
-}
-
-export async function corruptArchive(archive: string, output: string): Promise<CorruptionPlan> {
-  await copyFile(archive, output);
-  const plan = await planCorruption(archive, output);
-  // Flip a byte in the VALUE region (past the offset table) of the big diag
-  // page, so the offset table and zero-length rows stay parseable but the
-  // page payload CRC-32 fails, poisoning the whole column segment.
-  const diagFlip =
-    plan.bigDiagPageOffset + BigInt(FRAME_HEADER_SIZE + plan.bigDiagOffsetTableBytes + 8192);
-  await flip(output, diagFlip);
-  // Service page: flip inside its value region too (past its offset table).
-  await flip(
-    output,
-    plan.servicePageOffset + BigInt(FRAME_HEADER_SIZE + plan.serviceOffsetTableBytes + 64),
-  );
   return plan;
 }
 
 async function main(): Promise<void> {
   const [archive, output] = process.argv.slice(2);
   if (!archive || !output) {
-    process.stderr.write('usage: corrupt <input.lcar> <output-corrupt.lcar>\n');
+    process.stderr.write('usage: corrupt <input.lcar> <output-foreign.lcar>\n');
     process.exit(2);
   }
-  const plan = await corruptArchive(archive, output);
+  const plan = await mixForeignServicePage(archive, output);
   process.stdout.write(
     JSON.stringify(
       {
         output,
-        flipped: [
-          { column: 'diag', pageOffset: plan.bigDiagPageOffset.toString() },
-          { column: 'service', pageOffset: plan.servicePageOffset.toString() },
-        ],
+        foreignServicePage: {
+          pageOffset: plan.servicePageOffset.toString(),
+          firstRow: plan.firstRow,
+          rowCount: plan.rowCount,
+        },
       },
       null,
       2,
@@ -102,7 +177,7 @@ async function main(): Promise<void> {
 
 if (require.main === module) {
   main().catch((err) => {
-    process.stderr.write(`corrupt failed: ${err.stack ?? err}\n`);
+    process.stderr.write(`foreign page mix failed: ${err.stack ?? err}\n`);
     process.exit(1);
   });
 }

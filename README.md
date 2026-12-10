@@ -6,8 +6,11 @@
 - 语言/运行时：TypeScript + Node.js（仅用 Node 内置模块，`npm install` 只装编译期类型）
 - 归档：三列（服务名 / 耗时毫秒 / 诊断字节），各列独立分页，页在文件中乱序排列
 - 每页独立 CRC-32 校验；单页损坏只使该页覆盖的列段不可用，其它列与后续完好页照常使用
-- 有界内存：224 MiB 的大诊断页按 1 MiB 块流式读取并增量校验，单查询进程峰值 RSS < 80 MiB
-- 一条命令完成“生成 → 完好轮查询 → 损坏轮查询 → 逐行核对 → RSS/时限断言”的对照回放
+- **可信目录优先**：帧自身再自洽，只要载荷 CRC-32 与目录钉住的 `pageCrc32` 不符（例如复查时
+  混入的另一份归档的同位置服务页），该页覆盖的整段服务名一律判为不可读
+- 有界内存：224 MiB 的大诊断由**单行**独占，按 1 MiB 块流式读取、增量校验，并以 16 KiB
+  base64 写块背压投递；常驻服务进程峰值 RSS 远低于 160 MiB
+- 一条命令完成“生成 → 完好轮 HTTP 查询 → 外来页错配轮 HTTP 查询 → 逐行流式核对 → RSS/时限断言”的对照回放
 
 ## 快速开始
 
@@ -32,8 +35,8 @@ node dist/generator.js ./lcar-data/a.lcar [rows=66000] [bigPageMiB=224]
 # 一次性查询（独立短生命周期进程，stderr 打印 peakRssKiB）
 node dist/query-cli.js --archive ./lcar-data/a.lcar --service billing --min-duration-ms 1300
 
-# 制造一份损坏副本（可信目录不动，翻转一个服务页 + 大诊断页的值区字节）
-node dist/corrupt.js ./lcar-data/a.lcar ./lcar-data/a-corrupt.lcar
+# 制造一份混入外来服务页的副本（可信目录不动；该页帧头/CRC 自洽，但与目录钉住的 CRC 不符）
+node dist/corrupt.js ./lcar-data/a.lcar ./lcar-data/a-foreign.lcar
 
 # 常驻 HTTP 服务
 node dist/server.js --archive ./lcar-data/a.lcar --port 8080
@@ -56,7 +59,19 @@ curl "http://127.0.0.1:8080/query?service=billing&minDurationMs=1300"
 
 页内出现以下任一情况，该页覆盖的**整段列值**均判为不可用，但同一次查询继续使用其它列
 和后续完好页：值截断、blob 偏移表与目录页界不符、偏移非单调/越界、CRC-32 校验失败。
-最终结果按原始行号排序，每行只出现一次。
+此外，**帧头携带的载荷 CRC-32 与可信目录条目的 `pageCrc32` 不一致时，即使该帧自身的所有
+内部校验都通过，也整页判故障**——这正是混入的另一份归档同位置页的特征。最终结果按原始
+行号排序，每行只出现一次。
+
+### 外来服务页与 224 MiB 单行诊断
+
+生成器把整个 224 MiB 诊断预算放到单独一行（`GIANT_ROW`，位于第二个服务页内），该行属于
+与查询目标不同的服务、耗时达到门限。因此：
+
+- 完好轮：该行在服务名过滤阶段即被**跳过**，224 MiB 完全不读取；
+- 错配轮：其服务页被同位置的外来页替换后，服务名整段不可读，无法再证明它是别的服务；
+  耗时仍达到门限，于是该行转为 **review**，必须把完整 224 MiB 诊断按原行序流式返回。
+  同页中能确定耗时低于门限的行依旧跳过，后续完好诊断页的结果照常交付。
 
 ## 归档格式 LCAR v1（公开规范）
 
@@ -142,10 +157,14 @@ CRC-32 采用 ISO 3309 / ITU-T V.42 多项式（与 zlib/gzip 相同），通过
       "diag": { "readable": true, "dataBase64": "" } }
   ],
   "poisonedPages": [
-    { "columnId": 2, "firstRow": 1, "rowCount": 60000, "reason": "page CRC-32 mismatch" }
+    { "columnId": 0, "firstRow": 5000, "rowCount": 5000,
+      "reason": "frame payload CRC-32 does not match the trusted catalog entry" }
   ]
 }
 ```
+
+响应是流式的：诊断字节在 1 MiB 读取窗内编码成 base64，并以 16 KiB 小块经背压写入，
+单个 224 MiB 值从不同时以原始字节和 base64 文本两种形态驻留内存。
 
 ## 内存与时序设计要点
 
@@ -153,8 +172,12 @@ CRC-32 采用 ISO 3309 / ITU-T V.42 多项式（与 zlib/gzip 相同），通过
 - blob 页先读偏移表做边界/单调性校验，再按“本次查询实际需要的行”稀疏提取，
   其余窗口仅参与 CRC 不累加内容；诊断字节只为最终返回的行保留。
 - 复用单个 1 MiB 块缓冲；服务名/耗时页本身很小，整页读取仍远低于预算。
-- 对照回放的每个查询都在**全新的短生命周期 Node 进程**中运行，峰值 RSS 同时用进程
-  自身读取的 `/proc/self/status: VmHWM` 与父进程轮询的 `VmRSS` 两路度量取较大值。
+- 诊断页先整页流式校验（不保留字节），通过后再按行前向稀疏重读并即时 base64 输出；
+  base64 编码器逐值复位，跨行吗串字节，且每个写块在交给 sink 前复制，避免缓冲别名。
+- 写块控制在 16 KiB，限制慢速 HTTP 客户端背压时在内核/socket 层积压的在途字节。
+- 对照回放的每一轮都在**全新的短生命周期 HTTP 服务进程**中运行，峰值 RSS 同时用进程
+  自身退出时读取的 `/proc/self/status: VmHWM` 与父进程轮询的 `VmRSS` 两路度量取较大值；
+  父进程侧的响应核对器按字节增量扫描并增量解码 base64，自身也不缓存 224 MiB 响应。
 
 ## 目录结构
 
@@ -163,10 +186,10 @@ src/
   format.ts     LCAR v1 二进制布局、编解码与校验常量
   crc.ts        增量 CRC-32（zlib.crc32 封装）
   reader.ts     有界内存读取器与 hit/review/skip 查询语义
-  generator.ts  确定性归档生成器（乱序页、独立分页、224 MiB 流式大页）
-  corrupt.ts    损坏副本构造（目录不动，定向翻转值区字节）
-  query-cli.ts  一次性查询进程（JSON 到 stdout，峰值 RSS 到 stderr）
-  server.ts     常驻 HTTP 服务
-  replay.ts     一条命令的对照回放与断言
-  selftest.ts   小归档正确性/损坏/边界/零字节自测
+  generator.ts  确定性归档生成器（乱序页、独立分页、224 MiB 单行流式大诊断）
+  corrupt.ts    外来服务页混入（目录不动，同位置页自洽但与目录 CRC 不符）
+  query-cli.ts  一次性流式查询进程（JSON 到 stdout，峰值 RSS 到 stderr）
+  server.ts     常驻 HTTP 服务（流式背压响应，退出时报告峰值 RSS）
+  replay.ts     一条命令的双进程 HTTP 对照回放、增量逐行核对与断言
+  selftest.ts   小归档正确性/损坏/边界/零字节/外来页/流式一致性自测
 ```

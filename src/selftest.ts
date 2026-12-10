@@ -24,7 +24,9 @@ import {
   type CatalogEntry,
 } from './format';
 import { crc32Buffer } from './crc';
-import { ArchiveReader } from './reader';
+import { ArchiveReader, type StreamSink } from './reader';
+import { mixForeignServicePage } from './corrupt';
+import { resultToJson } from './query-cli';
 
 interface TinyColumn {
   columnId: number;
@@ -315,6 +317,84 @@ async function main(): Promise<void> {
       assert(byRow.get(1)!.diag.bytes.equals(Buffer.from('tiny')), 'small blob before big blob intact');
       assert(byRow.get(3)!.diag.bytes.equals(Buffer.from([1, 2, 3])), 'small blob after big blob intact');
       assert(q.poisonedPages.length === 0, 'large intact page has no faults');
+    }
+
+    // ---- 8. foreign service page: self-consistent frame, catalog CRC clash -
+    const f8 = path.join(dir, 'foreign.lcar');
+    const f8Foreign = path.join(dir, 'foreign-mix.lcar');
+    await writeTinyArchive(f8, 6, [
+      // Two independent service pages; the mixer replaces the second one.
+      {
+        columnId: COLUMN_SERVICE,
+        codec: CODEC_BLOB_TABLE,
+        firstRow: 0,
+        values: [Buffer.from('svcA'), Buffer.from('svcA'), Buffer.from('svcB')],
+      },
+      {
+        columnId: COLUMN_SERVICE,
+        codec: CODEC_BLOB_TABLE,
+        firstRow: 3,
+        values: [Buffer.from('svcA'), Buffer.from('svcC'), Buffer.from('svcD')],
+      },
+      { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [200n, 200n, 200n, 50n, 200n, 200n] },
+      {
+        columnId: COLUMN_DIAG,
+        codec: CODEC_BLOB_TABLE,
+        firstRow: 0,
+        values: [Buffer.from('a'), Buffer.from('bb'), Buffer.from('ccc'), Buffer.from('d'), Buffer.from('e'), Buffer.from('f')],
+      },
+    ]);
+    await mixForeignServicePage(f8, f8Foreign);
+    {
+      const r = await ArchiveReader.open(f8Foreign);
+      const q = await r.query('svcA', 100);
+      await r.close();
+      const byRow = new Map(q.rows.map((x) => [x.row, x]));
+      // The whole foreign segment (rows 3..5) is unreadable: nothing there can
+      // be proven to be another service, so only the below-threshold row 3 is
+      // skipped. Rows 2 is skipped up-front as a proven different service.
+      assert(q.poisonedPages.length === 1 && q.poisonedPages[0].columnId === COLUMN_SERVICE, 'foreign service page poisons the service segment');
+      assert(q.poisonedPages[0].firstRow === 3, 'the second service page is the one poisoned');
+      assert(q.rows.length === 4, `foreign segment yields 4 returned rows, got ${q.rows.length}`);
+      assert(!byRow.has(2) && !byRow.has(3), 'provably foreign / below-threshold rows stay skipped');
+      assert(byRow.get(0)!.class === 'hit', 'rows on the intact first page can still be hits');
+      assert(
+        [4, 5].every((r) => byRow.get(r)?.class === 'review'),
+        'rows on the foreign segment can never be classified as hits',
+      );
+      assert(
+        q.rows.filter((x) => x.row >= 3).every((x) => x.serviceName === null),
+        'service names on the foreign segment are not exposed',
+      );
+      assert(byRow.get(4)!.diag.readable, 'diagnostic column is unaffected by a foreign service page');
+    }
+
+    // ---- 9. streaming JSON wire format equals the materialized answer ------
+    {
+      const r = await ArchiveReader.open(f1);
+      const materialized = await r.query('svcA', 100);
+      const chunks: Buffer[] = [];
+      const sink: StreamSink = {
+        write: async (chunk: string | Buffer) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        },
+      };
+      await r.streamQueryJson('svcA', 100, sink);
+      await r.close();
+      const streamed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const expected = JSON.parse(resultToJson(materialized));
+      assert(
+        JSON.stringify(streamed.rows) === JSON.stringify(expected.rows),
+        'streaming and materialized rows (including base64 diagnostics) are identical',
+      );
+      assert(
+        streamed.totalRows === expected.totalRows &&
+          streamed.skippedRows === expected.skippedRows &&
+          streamed.service === expected.service &&
+          streamed.minDurationMs === expected.minDurationMs &&
+          JSON.stringify(streamed.poisonedPages) === JSON.stringify(expected.poisonedPages),
+        'streaming and materialized answer envelopes are identical',
+      );
     }
 
     console.log(`selftest: ${passed} assertions passed`);
