@@ -5,6 +5,7 @@
 import { mkdir, rm, open } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
+import { createHash } from 'node:crypto';
 import {
   COLUMN_DIAG,
   COLUMN_DURATION,
@@ -23,7 +24,9 @@ import {
   frameLength,
   type CatalogEntry,
 } from './format';
-import { crc32Buffer } from './crc';
+import { CRC_INIT, crc32Buffer, crc32Update } from './crc';
+import { crcPatchSuffix4 } from './crcforge';
+import { computeBatchCredential, BatchConfirmationError } from './credential';
 import { ArchiveReader } from './reader';
 
 interface TinyColumn {
@@ -38,7 +41,12 @@ interface TinyColumn {
   breakBoundary?: boolean;
 }
 
-async function writeTinyArchive(file: string, rows: number, columns: TinyColumn[]): Promise<void> {
+interface TinyArchive {
+  credential: Buffer;
+  catalogOffset: bigint;
+}
+
+async function writeTinyArchive(file: string, rows: number, columns: TinyColumn[]): Promise<TinyArchive> {
   const fh = await open(file, 'w');
   try {
     await fh.write(Buffer.alloc(HEADER_SIZE, 0), 0, HEADER_SIZE, 0);
@@ -65,9 +73,10 @@ async function writeTinyArchive(file: string, rows: number, columns: TinyColumn[
         payload = Buffer.allocUnsafe(8 * n);
         col.ints!.forEach((v, i) => payload.writeBigInt64LE(v, i * 8));
       }
-      // Checksum is computed over the ORIGINAL payload; tampering afterwards
-      // models on-disk corruption and must make the reader's CRC check fail.
+      // Digests are computed over the ORIGINAL payload; tampering afterwards
+      // models on-disk corruption and must make the reader's checks fail.
       const crc = crc32Buffer(payload);
+      const pageSha256 = createHash('sha256').update(payload).digest();
       if (col.tamper) payload = col.tamper(payload);
       const pageOffset = cursor;
       const pageLength = frameLength(payload.length);
@@ -83,6 +92,7 @@ async function writeTinyArchive(file: string, rows: number, columns: TinyColumn[
         rowCount: n,
         pageCrc32: crc,
         reserved: 0,
+        pageSha256,
       });
       cursor += pageLength;
     }
@@ -109,6 +119,7 @@ async function writeTinyArchive(file: string, rows: number, columns: TinyColumn[
     header.writeUInt32LE(MAGIC, 0);
     header.writeUInt32LE(FORMAT_VERSION, 4);
     await fh.write(header, 0, HEADER_SIZE, 0);
+    return { credential: computeBatchCredential(header, catFrame), catalogOffset };
   } finally {
     await fh.close();
   }
@@ -139,7 +150,7 @@ async function main(): Promise<void> {
     // ---- 1. basic round trip, binary-safe, zero-length, threshold edges ----
     const f1 = path.join(dir, 'basic.lcar');
     const rows = 6;
-    await writeTinyArchive(f1, rows, [
+    const a1 = await writeTinyArchive(f1, rows, [
       {
         columnId: COLUMN_SERVICE,
         codec: CODEC_BLOB_TABLE,
@@ -167,7 +178,7 @@ async function main(): Promise<void> {
       },
     ]);
     {
-      const r = await ArchiveReader.open(f1);
+      const r = await ArchiveReader.open(f1, a1.credential);
       const q = await r.query('svcA', 100);
       await r.close();
       const byRow = new Map(q.rows.map((x) => [x.row, x]));
@@ -182,7 +193,7 @@ async function main(): Promise<void> {
 
     // ---- 2. corrupted diagnostic page -> unreadable marker, hits survive ---
     const f2 = path.join(dir, 'diagbad.lcar');
-    await writeTinyArchive(f2, 3, [
+    const a2 = await writeTinyArchive(f2, 3, [
       {
         columnId: COLUMN_SERVICE,
         codec: CODEC_BLOB_TABLE,
@@ -203,7 +214,7 @@ async function main(): Promise<void> {
       },
     ]);
     {
-      const r = await ArchiveReader.open(f2);
+      const r = await ArchiveReader.open(f2, a2.credential);
       const q = await r.query('svcA', 100);
       await r.close();
       assert(q.rows.length === 2, 'two svcA rows returned');
@@ -214,7 +225,7 @@ async function main(): Promise<void> {
 
     // ---- 3. corrupted service page -> undecidable rows become review -------
     const f3 = path.join(dir, 'svcbad.lcar');
-    await writeTinyArchive(f3, 3, [
+    const a3 = await writeTinyArchive(f3, 3, [
       {
         columnId: COLUMN_SERVICE,
         codec: CODEC_BLOB_TABLE,
@@ -235,7 +246,7 @@ async function main(): Promise<void> {
       },
     ]);
     {
-      const r = await ArchiveReader.open(f3);
+      const r = await ArchiveReader.open(f3, a3.credential);
       const q = await r.query('svcA', 100);
       await r.close();
       const byRow = new Map(q.rows.map((x) => [x.row, x]));
@@ -247,7 +258,7 @@ async function main(): Promise<void> {
 
     // ---- 4. boundary mismatch poisons only that page -----------------------
     const f4 = path.join(dir, 'boundary.lcar');
-    await writeTinyArchive(f4, 2, [
+    const a4 = await writeTinyArchive(f4, 2, [
       { columnId: COLUMN_SERVICE, codec: CODEC_BLOB_TABLE, firstRow: 0, values: [Buffer.from('a'), Buffer.from('bb')] },
       { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [1n, 2n] },
       {
@@ -259,7 +270,7 @@ async function main(): Promise<void> {
       },
     ]);
     {
-      const r = await ArchiveReader.open(f4);
+      const r = await ArchiveReader.open(f4, a4.credential);
       const q = await r.query('a', 1);
       await r.close();
       assert(q.poisonedPages.some((p) => p.columnId === COLUMN_DIAG), 'boundary mismatch reported');
@@ -268,14 +279,14 @@ async function main(): Promise<void> {
 
     // ---- 5. frame-level byte flip after catalog is trusted -----------------
     const f5 = path.join(dir, 'frameflip.lcar');
-    await writeTinyArchive(f5, 2, [
+    const a5 = await writeTinyArchive(f5, 2, [
       { columnId: COLUMN_SERVICE, codec: CODEC_BLOB_TABLE, firstRow: 0, values: [Buffer.from('a'), Buffer.from('b')] },
       { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [1n, 2n] },
       { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values: [Buffer.from('x'), Buffer.from('y')] },
     ]);
     await flipByte(f5, BigInt(HEADER_SIZE + FRAME_HEADER_SIZE)); // first frame payload first byte
     {
-      const r = await ArchiveReader.open(f5);
+      const r = await ArchiveReader.open(f5, a5.credential);
       const q = await r.query('a', 1);
       await r.close();
       assert(q.poisonedPages.length >= 1, 'flipped frame detected');
@@ -283,7 +294,7 @@ async function main(): Promise<void> {
 
     // ---- 6. threshold equality is inclusive --------------------------------
     {
-      const r = await ArchiveReader.open(f1);
+      const r = await ArchiveReader.open(f1, a1.credential);
       const q = await r.query('svcA', 101);
       await r.close();
       assert(q.rows.every((x) => x.class === 'review'), 'duration 100 < 101: no hits, rows remain review/skipped');
@@ -300,12 +311,12 @@ async function main(): Promise<void> {
       const diagValues = [Buffer.alloc(0), Buffer.from('tiny'), big, Buffer.from([1, 2, 3]), Buffer.alloc(0)];
       const svcValues = Array.from({ length: N }, () => Buffer.from('svcA'));
       const ints = Array.from({ length: N }, () => 100n);
-      await writeTinyArchive(f7, N, [
+      const a7 = await writeTinyArchive(f7, N, [
         { columnId: COLUMN_SERVICE, codec: CODEC_BLOB_TABLE, firstRow: 0, values: svcValues },
         { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints },
         { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values: diagValues },
       ]);
-      const r = await ArchiveReader.open(f7);
+      const r = await ArchiveReader.open(f7, a7.credential);
       const q = await r.query('svcA', 100);
       await r.close();
       const byRow = new Map(q.rows.map((x) => [x.row, x]));
@@ -315,6 +326,125 @@ async function main(): Promise<void> {
       assert(byRow.get(1)!.diag.bytes.equals(Buffer.from('tiny')), 'small blob before big blob intact');
       assert(byRow.get(3)!.diag.bytes.equals(Buffer.from([1, 2, 3])), 'small blob after big blob intact');
       assert(q.poisonedPages.length === 0, 'large intact page has no faults');
+    }
+
+    // ---- 8. wrong credential -> batch not confirmed, no rows ----------------
+    {
+      const foreign = createHash('sha256').update('some other batch').digest();
+      let threw = false;
+      const r = await ArchiveReader.open(f1, foreign);
+      try {
+        await r.query('svcA', 100);
+      } catch (err) {
+        threw = err instanceof BatchConfirmationError;
+      } finally {
+        await r.close();
+      }
+      assert(threw, 'foreign credential must fail batch confirmation');
+    }
+
+    // ---- 9. tampered catalog byte -> batch not confirmed --------------------
+    const f9 = path.join(dir, 'catalogbad.lcar');
+    {
+      const a9 = await writeTinyArchive(f9, 2, [
+        { columnId: COLUMN_SERVICE, codec: CODEC_BLOB_TABLE, firstRow: 0, values: [Buffer.from('a'), Buffer.from('b')] },
+        { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [1n, 2n] },
+        { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values: [Buffer.from('x'), Buffer.from('y')] },
+      ]);
+      await flipByte(f9, a9.catalogOffset + BigInt(FRAME_HEADER_SIZE) + 10n);
+      let threw = false;
+      const r = await ArchiveReader.open(f9, a9.credential);
+      try {
+        await r.query('a', 1);
+      } catch (err) {
+        threw = err instanceof BatchConfirmationError;
+      } finally {
+        await r.close();
+      }
+      assert(threw, 'edited catalog must fail batch confirmation');
+    }
+
+    // ---- 10. tampered header (row count) -> batch not confirmed -------------
+    const f10 = path.join(dir, 'headerbad.lcar');
+    {
+      const a10 = await writeTinyArchive(f10, 2, [
+        { columnId: COLUMN_SERVICE, codec: CODEC_BLOB_TABLE, firstRow: 0, values: [Buffer.from('a'), Buffer.from('b')] },
+        { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [1n, 2n] },
+        { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values: [Buffer.from('x'), Buffer.from('y')] },
+      ]);
+      await flipByte(f10, 10n); // inside totalRows
+      let threw = false;
+      const r = await ArchiveReader.open(f10, a10.credential);
+      try {
+        await r.query('a', 1);
+      } catch (err) {
+        threw = err instanceof BatchConfirmationError;
+      } finally {
+        await r.close();
+      }
+      assert(threw, 'edited header must fail batch confirmation');
+    }
+
+    // ---- 11. forged page: same length, same CRC-32, different bytes ---------
+    // Only the catalog-bound SHA-256 may catch this; the forged page poisons
+    // exactly its own column segment and nothing else.
+    const f11 = path.join(dir, 'forged.lcar');
+    {
+      const diagValues = [Buffer.from('original-0'), Buffer.from('original-1'), Buffer.from('original-2')];
+      const a11 = await writeTinyArchive(f11, 3, [
+        {
+          columnId: COLUMN_SERVICE,
+          codec: CODEC_BLOB_TABLE,
+          firstRow: 0,
+          values: [Buffer.from('svcA'), Buffer.from('svcA'), Buffer.from('svcA')],
+        },
+        { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [500n, 500n, 500n] },
+        { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values: diagValues },
+      ]);
+      // Locate the diag page: it is the third page written, right after the
+      // service and duration frames. Recompute offsets from the catalog.
+      const r0 = await ArchiveReader.open(f11, a11.credential);
+      const { segments } = await r0.loadCatalog();
+      await r0.close();
+      const diagSeg = segments[COLUMN_DIAG][0];
+      const payloadBase = diagSeg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE);
+      const payloadLen = Number(diagSeg.entry.pageLength) - FRAME_HEADER_SIZE;
+      const origCrc = diagSeg.entry.pageCrc32;
+
+      // Flip content in the value region, then solve the last 4 payload
+      // bytes to restore the original CRC-32.
+      const fh = await open(f11, 'r+');
+      try {
+        const payload = Buffer.allocUnsafe(payloadLen);
+        await fh.read(payload, 0, payloadLen, Number(payloadBase));
+        const tableBytes = 4 * (3 + 1);
+        payload[tableBytes] ^= 0xff; // alter a real diagnostic byte
+        const crcPrefix = crc32Update(CRC_INIT, payload.subarray(0, payloadLen - 4));
+        const patch = crcPatchSuffix4(crcPrefix, origCrc);
+        patch.copy(payload, payloadLen - 4);
+        assert(crc32Buffer(payload) === origCrc, 'forged page keeps the original CRC-32');
+        assert(payload.length === payloadLen, 'forged page keeps the original length');
+        assert(
+          !createHash('sha256').update(payload).digest().equals(diagSeg.entry.pageSha256),
+          'forged page has a different SHA-256',
+        );
+        await fh.write(payload, 0, payloadLen, Number(payloadBase));
+      } finally {
+        await fh.close();
+      }
+
+      const r = await ArchiveReader.open(f11, a11.credential);
+      const q = await r.query('svcA', 100);
+      await r.close();
+      assert(q.rows.length === 3, 'all rows still returned after the page swap');
+      assert(q.rows.every((x) => x.class === 'hit'), 'classification unaffected by the swapped diag page');
+      assert(q.rows.every((x) => !x.diag.readable), 'swapped page values all unavailable');
+      assert(
+        q.poisonedPages.length === 1 &&
+          q.poisonedPages[0].columnId === COLUMN_DIAG &&
+          /SHA-256/.test(q.poisonedPages[0].reason),
+        'forged page detected via SHA-256 despite matching CRC-32',
+      );
     }
 
     console.log(`selftest: ${passed} assertions passed`);

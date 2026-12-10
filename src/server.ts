@@ -1,31 +1,43 @@
 /**
  * Long-running HTTP front-end over the same ArchiveReader.
  *
+ *   node dist/server.js --archive <file.lcar> --credential-file <batch.cred> [--port 8080]
+ *
  *   GET /health
  *   GET /query?service=<name>&minDurationMs=<n>
  *
- * The archive handle is opened once and reused; each request runs the same
- * bounded-memory query path as the one-shot CLI.
+ * The archive handle and the batch credential are loaded once and reused;
+ * each request runs the same bounded-memory query path as the one-shot CLI.
+ * A query against an unconfirmable batch answers 409 with the failure
+ * receipt (zero rows), never 200.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { URL } from 'node:url';
-import { ArchiveReader } from './reader';
-import { resultToJson } from './query-cli';
+import { ArchiveReader, BatchConfirmationError } from './reader';
+import { loadCredential } from './credential';
+import { failureReceipt, successReceipt } from './query-cli';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   let archive = '';
   let port = 8080;
+  let credentialHex: string | undefined;
+  let credentialFile: string | undefined;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--archive') archive = args[++i];
     else if (args[i] === '--port') port = Number(args[++i]);
+    else if (args[i] === '--credential') credentialHex = args[++i];
+    else if (args[i] === '--credential-file') credentialFile = args[++i];
   }
-  if (!archive) {
-    process.stderr.write('usage: server --archive <file.lcar> [--port 8080]\n');
+  if (!archive || (!credentialHex && !credentialFile)) {
+    process.stderr.write(
+      'usage: server --archive <file.lcar> (--credential <64-hex> | --credential-file <batch.cred>) [--port 8080]\n',
+    );
     process.exit(2);
   }
 
-  const reader = await ArchiveReader.open(archive);
+  const credential = await loadCredential({ hex: credentialHex, file: credentialFile });
+  const reader = await ArchiveReader.open(archive, credential);
   const send = (res: ServerResponse, code: number, body: string): void => {
     res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' });
     res.end(body);
@@ -46,8 +58,15 @@ async function main(): Promise<void> {
       }
       reader
         .query(service, minDurationMs)
-        .then((result) => send(res, 200, resultToJson(result)))
-        .catch((err: Error) => send(res, 500, JSON.stringify({ error: err.message })));
+        .then((result) => send(res, 200, successReceipt(result)))
+        .catch((err: Error) => {
+          if (err instanceof BatchConfirmationError) {
+            // Fail closed: receipt, no rows, never a 200.
+            send(res, 409, failureReceipt(err));
+          } else {
+            send(res, 500, JSON.stringify({ error: err.message }));
+          }
+        });
       return;
     }
     send(res, 404, JSON.stringify({ error: 'not found' }));

@@ -1,5 +1,5 @@
 /**
- * LCAR v1 — Local ColumnAR binary archive.
+ * LCAR v2 — Local ColumnAR binary archive.
  *
  * On-disk layout (all multi-byte integers are little-endian):
  *
@@ -31,21 +31,32 @@
  *   s64[n]  durations
  *
  * Catalog page (trusted metadata; frame codec = 3 CATALOG):
- *   u32 entryCount, then entryCount * 48-byte entries:
+ *   u32 entryCount, then entryCount * 72-byte entries:
  *     u64 pageOffset, u64 pageLength, u32 columnId, u32 codec,
- *     u32 firstRow,   u32 rowCount,    u32 pageCrc32, u32 reserved
+ *     u32 firstRow,   u32 rowCount,    u32 pageCrc32, u32 reserved,
+ *     32 bytes pageSha256 (SHA-256 of the payload, forgery-resistant)
  *   pageLength covers the whole frame (frame header + payload).
  *
- * A page whose frame/CRC/boundary checks fail poisons exactly the column
- * segment it covers; other pages (even of the same column) stay usable.
+ * Batch credential (held separately by operations, 32 bytes <= 64 byte limit):
+ *   SHA-256 over (file header ‖ catalog frame header ‖ catalog body).
+ *   The catalog authenticates every page through its per-page SHA-256, so the
+ *   single 32-byte credential confirms the whole batch. A swapped package or
+ *   an unconfirmable catalog makes the client fail closed with a receipt and
+ *   zero rows; a single swapped page fails only its own column segment even
+ *   if its length and CRC-32 were forged to match.
+ *
+ * A page whose frame/CRC/SHA-256/boundary checks fail poisons exactly the
+ * column segment it covers; other pages (even of the same column) stay usable.
  */
 
 export const MAGIC = 0x5241434c; // 'LCAR' little-endian
 export const FRAME_MAGIC = 0x5041434c; // 'LCAP'
-export const FORMAT_VERSION = 1;
+export const FORMAT_VERSION = 2;
 export const HEADER_SIZE = 64;
 export const FRAME_HEADER_SIZE = 28;
-export const CATALOG_ENTRY_SIZE = 48;
+export const CATALOG_ENTRY_SIZE = 72;
+export const PAGE_HASH_SIZE = 32; // SHA-256
+export const CREDENTIAL_SIZE = 32; // SHA-256 batch credential, <= 64 bytes
 
 export const COLUMN_SERVICE = 0;
 export const COLUMN_DURATION = 1;
@@ -67,6 +78,8 @@ export interface CatalogEntry {
   rowCount: number;
   pageCrc32: number;
   reserved: number;
+  /** SHA-256 of the page payload; the forgery-resistant per-page fingerprint. */
+  pageSha256: Buffer;
 }
 
 export interface ArchiveMeta {
@@ -148,7 +161,7 @@ export function frameLength(payloadLen: number): bigint {
 }
 
 export function encodeCatalogEntry(buf: Buffer, at: number, e: CatalogEntry): void {
-  // The catalog body starts with a 4-byte entry count; entries follow at 4 + i*48.
+  // The catalog body starts with a 4-byte entry count; entries follow at 4 + i*72.
   const o = 4 + at * CATALOG_ENTRY_SIZE;
   buf.writeBigUInt64LE(e.pageOffset, o);
   buf.writeBigUInt64LE(e.pageLength, o + 8);
@@ -158,6 +171,8 @@ export function encodeCatalogEntry(buf: Buffer, at: number, e: CatalogEntry): vo
   buf.writeUInt32LE(e.rowCount, o + 28);
   buf.writeUInt32LE(e.pageCrc32 >>> 0, o + 32);
   buf.writeUInt32LE(e.reserved, o + 36);
+  if (e.pageSha256.length !== PAGE_HASH_SIZE) throw new Error('page hash must be 32 bytes');
+  e.pageSha256.copy(buf, o + 40);
 }
 
 export function decodeCatalogEntries(buf: Buffer, count: number): CatalogEntry[] {
@@ -173,6 +188,7 @@ export function decodeCatalogEntries(buf: Buffer, count: number): CatalogEntry[]
       rowCount: buf.readUInt32LE(o + 28),
       pageCrc32: buf.readUInt32LE(o + 32),
       reserved: buf.readUInt32LE(o + 36),
+      pageSha256: Buffer.from(buf.subarray(o + 40, o + 40 + PAGE_HASH_SIZE)),
     };
   }
   return out;

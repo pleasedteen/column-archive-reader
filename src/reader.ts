@@ -3,11 +3,22 @@
  *
  * Memory strategy for the 224 MiB page:
  *  - Only the 64-byte file header and the small catalog are read fully.
- *  - A page is streamed in fixed-size chunks; CRC-32 is updated incrementally.
+ *  - A page is streamed in fixed-size chunks; CRC-32 and the per-page
+ *    SHA-256 (catalog-authenticated) are updated incrementally.
  *  - For blob pages only the rows the current query needs are copied out,
  *    and only the rows that survive service/duration filtering are kept.
  *  - A single reusable chunk buffer is shared by every page in a query.
+ *
+ * Batch confirmation: the reader is opened with the 32-byte credential that
+ * operations keeps separately. Before any row is released, the file header
+ * and catalog frame must hash to exactly that credential; otherwise the
+ * query fails closed with a BatchConfirmationError (client gets a failure
+ * receipt and zero rows). Once the catalog is confirmed, its per-page
+ * SHA-256 entries authenticate each page, so a swapped page — even one
+ * forged to keep the original length and CRC-32 — poisons only the column
+ * segment it covers.
  */
+import { createHash, type Hash } from 'node:crypto';
 import { open, type FileHandle } from 'node:fs/promises';
 import {
   COLUMN_DIAG,
@@ -26,6 +37,9 @@ import {
   type FrameHeader,
 } from './format';
 import { CRC_INIT, crc32Buffer, crc32Update } from './crc';
+import { BatchConfirmationError, computeBatchCredential, confirmBatch } from './credential';
+
+export { BatchConfirmationError } from './credential';
 
 export interface DiagValue {
   /** Raw diagnostic bytes; always present when readable is true (may be empty). */
@@ -89,13 +103,18 @@ class SortedWanted {
 
 const STREAM_CHUNK = 1 * 1024 * 1024;
 const EMPTY_BUF = Buffer.alloc(0);
+/** Catalogs are tiny; anything bigger means the header was tampered with. */
+const MAX_CATALOG_BYTES = 64 * 1024 * 1024;
 
 export class ArchiveReader {
-  private constructor(private readonly fh: FileHandle) {}
+  private constructor(
+    private readonly fh: FileHandle,
+    private readonly credential: Buffer,
+  ) {}
 
-  static async open(path: string): Promise<ArchiveReader> {
+  static async open(path: string, credential: Buffer): Promise<ArchiveReader> {
     const fh = await open(path, 'r');
-    return new ArchiveReader(fh);
+    return new ArchiveReader(fh, credential);
   }
 
   async close(): Promise<void> {
@@ -109,28 +128,68 @@ export class ArchiveReader {
     return buf;
   }
 
-  /** Read the header and validate the trusted catalog. Bad pages are reported. */
+  /**
+   * Read the header, confirm the batch against the held credential, and
+   * validate the (now trusted) catalog. Any failure to confirm the batch —
+   * swapped package, edited catalog, tampered header — raises
+   * BatchConfirmationError so the client gets a failure receipt and no rows.
+   * Individual bad pages are reported as poisoned segments instead.
+   */
   async loadCatalog(): Promise<{ totalRows: number; segments: Segment[][] }> {
-    const headerBuf = await this.readAt(HEADER_SIZE, 0n);
-    const header = decodeHeader(headerBuf);
+    let headerBuf: Buffer;
+    try {
+      headerBuf = await this.readAt(HEADER_SIZE, 0n);
+    } catch {
+      throw new BatchConfirmationError('archive header is unreadable');
+    }
+    let header;
+    try {
+      header = decodeHeader(headerBuf);
+    } catch (err) {
+      throw new BatchConfirmationError(`archive header invalid: ${(err as Error).message}`);
+    }
     if (header.dataStart !== BigInt(HEADER_SIZE)) {
-      throw new Error('unexpected data start; archive layout unsupported');
+      throw new BatchConfirmationError('unexpected data start; archive layout unsupported');
     }
 
     const catLen = Number(header.catalogLength);
-    const catFrame = await this.readAt(catLen, header.catalogOffset);
+    const fileSize = (await this.fh.stat()).size;
+    if (
+      !Number.isSafeInteger(catLen) ||
+      catLen < FRAME_HEADER_SIZE + 4 ||
+      catLen > MAX_CATALOG_BYTES ||
+      header.catalogOffset < header.dataStart ||
+      header.catalogOffset + header.catalogLength > BigInt(fileSize)
+    ) {
+      throw new BatchConfirmationError('catalog bounds are implausible; package cannot be confirmed');
+    }
+
+    let catFrame: Buffer;
+    try {
+      catFrame = await this.readAt(catLen, header.catalogOffset);
+    } catch {
+      throw new BatchConfirmationError('catalog frame is unreadable');
+    }
+
+    // The whole trust decision is this one comparison: header + catalog must
+    // hash to the credential operations kept aside. Fail closed, no rows.
+    confirmBatch(computeBatchCredential(headerBuf, catFrame), this.credential, 'header+catalog fingerprint');
+
     const catHdr = decodeFrameHeader(catFrame.subarray(0, FRAME_HEADER_SIZE));
     const catBody = catFrame.subarray(FRAME_HEADER_SIZE);
-    if (catHdr.codec !== CODEC_CATALOG) throw new Error('catalog frame has wrong codec');
-
+    if (catHdr.codec !== CODEC_CATALOG) {
+      throw new BatchConfirmationError('catalog frame has wrong codec');
+    }
     const crc = crc32Buffer(catBody);
-    if (crc !== catHdr.frameCrc32) throw new Error('catalog CRC mismatch; archive is not trustworthy');
-    if (catBody.length < 4) throw new Error('catalog body truncated');
+    if (crc !== catHdr.frameCrc32 || crc !== header.catalogCrc32) {
+      throw new BatchConfirmationError('catalog CRC mismatch; archive is not trustworthy');
+    }
+    if (catBody.length < 4) throw new BatchConfirmationError('catalog body truncated');
     const entryCount = catBody.readUInt32LE(0);
     if (catBody.length !== catalogBodyLength(entryCount)) {
-      throw new Error('catalog length mismatch');
-    }    const entries = decodeCatalogEntries(catBody.subarray(4), entryCount);
-    const fileSize = (await this.fh.stat()).size;
+      throw new BatchConfirmationError('catalog length mismatch');
+    }
+    const entries = decodeCatalogEntries(catBody.subarray(4), entryCount);
 
     const segments: Segment[][] = [[], [], []];
     for (const entry of entries) {
@@ -189,8 +248,20 @@ export class ArchiveReader {
   }
 
   /**
+   * Final per-page authentication. CRC-32 catches random corruption; the
+   * catalog-bound SHA-256 catches a swapped page even when its length and
+   * CRC-32 were forged to match the original.
+   */
+  private static checkPageDigests(seg: Segment, crc: number, sha: Hash): void {
+    if (crc !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
+    if (!sha.digest().equals(seg.entry.pageSha256)) {
+      throw new Error('page SHA-256 mismatch (page swapped or forged)');
+    }
+  }
+
+  /**
    * Read a blob page and extract only `wantedRows`, streaming the value region.
-   * Throws (page fault) on any CRC/boundary/truncation problem.
+   * Throws (page fault) on any CRC/SHA-256/boundary/truncation problem.
    */
   private async streamBlobPage(
     seg: Segment,
@@ -220,7 +291,9 @@ export class ArchiveReader {
 
     const valuesBase = seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE + offsetsBytes);
     let crc = CRC_INIT;
-    crc = crc32Update(crc, offsets); // CRC covers the whole payload, offsets included
+    const sha = createHash('sha256');
+    crc = crc32Update(crc, offsets); // digests cover the whole payload, offsets included
+    sha.update(offsets);
 
     // Streaming window over the value region, expressed in absolute offsets:
     //   loaded [winStart, winStart+winLen); next unseen byte is `consumed`.
@@ -235,7 +308,9 @@ export class ArchiveReader {
       const want = Math.min(STREAM_CHUNK, valuesLen - consumed);
       const res = await this.fh.read(chunk, 0, want, valuesBase + BigInt(consumed));
       if (res.bytesRead !== want) throw new Error('blob value region truncated');
-      crc = crc32Update(crc, chunk.subarray(0, want));
+      const piece = chunk.subarray(0, want);
+      crc = crc32Update(crc, piece);
+      sha.update(piece);
       winStart = consumed;
       winLen = want;
       consumed += want;
@@ -295,9 +370,9 @@ export class ArchiveReader {
       wanted.advance();
     }
 
-    // Drain the remainder so every payload byte is checksummed exactly once.
+    // Drain the remainder so every payload byte is authenticated exactly once.
     while (consumed < valuesLen) await ensureWindow();
-    if (crc !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
+    ArchiveReader.checkPageDigests(seg, crc, sha);
     return out;
   }
 
@@ -360,7 +435,7 @@ export class ArchiveReader {
       }
       try {
         const payload = await this.readPayload(seg);
-        if (crc32Buffer(payload) !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
+        ArchiveReader.checkPageDigests(seg, crc32Buffer(payload), createHash('sha256').update(payload));
         const blobs = ArchiveReader.parseBlobPage(payload, seg.frame.rowCount);
         for (let i = 0; i < seg.frame.rowCount; i++) {
           const name = blobs.get(i)!.toString('utf8');
@@ -403,7 +478,7 @@ export class ArchiveReader {
         const need = 8 * n;
         if (need > seg.frame.payloadLen) throw new Error('duration values truncated');
         const payload = await this.readPayload(seg);
-        if (crc32Buffer(payload) !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
+        ArchiveReader.checkPageDigests(seg, crc32Buffer(payload), createHash('sha256').update(payload));
         if (payload.length !== need) throw new Error('duration payload boundary mismatch');
         const view = new DataView(payload.buffer, payload.byteOffset, payload.length);
         const wanted = new Set(durationWanted(seg));
@@ -492,19 +567,22 @@ export class ArchiveReader {
     return { service, minDurationMs, totalRows, rows, skippedRows, poisonedPages };
   }
 
-  /** Checksum an unneeded page without retaining any of its bytes. */
+  /** Authenticate an unneeded page without retaining any of its bytes. */
   private async verifyPageOnly(seg: Segment, chunk: Buffer): Promise<void> {
     let remaining = seg.frame.payloadLen;
     let offset = seg.entry.pageOffset + BigInt(FRAME_HEADER_SIZE);
     let crc = CRC_INIT;
+    const sha = createHash('sha256');
     while (remaining > 0) {
       const want = Math.min(chunk.length, remaining);
       const res = await this.fh.read(chunk, 0, want, offset);
       if (res.bytesRead !== want) throw new Error('page truncated');
-      crc = crc32Update(crc, chunk.subarray(0, want));
+      const piece = chunk.subarray(0, want);
+      crc = crc32Update(crc, piece);
+      sha.update(piece);
       remaining -= want;
       offset += BigInt(want);
     }
-    if (crc !== seg.frame.frameCrc32) throw new Error('page CRC-32 mismatch');
+    ArchiveReader.checkPageDigests(seg, crc, sha);
   }
 }

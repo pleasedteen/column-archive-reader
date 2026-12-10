@@ -7,10 +7,14 @@
  *   - diagnostics   (blob pages; one page holds exactly 224 MiB of raw bytes)
  *
  * Pages are written in shuffled order and each column is paged independently,
- * so page order on disk is unrelated to row order. A companion .source.json
+ * so page order on disk is unrelated to row order. Every page's payload gets
+ * a SHA-256 in the catalog, and the generator emits the 32-byte batch
+ * credential (SHA-256 of header ‖ catalog frame) into a separate .cred file
+ * for operations to keep under its own custody. A companion .source.json
  * records every generated value for independent round-trip checking.
  */
-import { open } from 'node:fs/promises';
+import { createHash, type Hash } from 'node:crypto';
+import { open, writeFile } from 'node:fs/promises';
 import {
   COLUMN_DIAG,
   COLUMN_DURATION,
@@ -18,6 +22,7 @@ import {
   CODEC_BLOB_TABLE,
   CODEC_CATALOG,
   CODEC_INT64_TABLE,
+  CREDENTIAL_SIZE,
   FORMAT_VERSION,
   FRAME_HEADER_SIZE,
   HEADER_SIZE,
@@ -30,6 +35,7 @@ import {
   type CatalogEntry,
 } from './format';
 import { CRC_INIT, crc32Buffer, crc32Update } from './crc';
+import { computeBatchCredential } from './credential';
 
 export interface GenerateOptions {
   rows: number;
@@ -77,6 +83,8 @@ export interface GenerateSummary extends GenerateOptions {
   file: string;
   bytes: number;
   pages: number;
+  credentialFile: string;
+  credentialHex: string;
   bigDiagPage: { firstRow: number; rowCount: number; rawBytes: number };
   smallDiagPage: { firstRow: number; rowCount: number; rawBytes: number };
 }
@@ -241,10 +249,12 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
       const pageOffset = offsets.get(s)!;
       let crc = CRC_INIT;
       let payloadLen = 0;
+      let pageSha256: Buffer;
       if (s.columnId === COLUMN_SERVICE) {
         const payload = servicePayloads.get(s.firstRow)!;
         payloadLen = payload.length;
         crc = crc32Buffer(payload);
+        pageSha256 = createHash('sha256').update(payload).digest();
         encodeFrameHeader(frameHdr, s.columnId, s.codec, s.firstRow, s.rowCount, payloadLen, crc);
         await fh.write(frameHdr, 0, FRAME_HEADER_SIZE, Number(pageOffset));
         await fh.write(payload, 0, payload.length, Number(pageOffset + BigInt(FRAME_HEADER_SIZE)));
@@ -256,6 +266,7 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
           view.setBigInt64(i * 8, BigInt(durationOf[s.firstRow + i]), true);
         }
         crc = crc32Buffer(payload);
+        pageSha256 = createHash('sha256').update(payload).digest();
         encodeFrameHeader(frameHdr, s.columnId, s.codec, s.firstRow, s.rowCount, payloadLen, crc);
         await fh.write(frameHdr, 0, FRAME_HEADER_SIZE, Number(pageOffset));
         await fh.write(payload, 0, payloadLen, Number(pageOffset + BigInt(FRAME_HEADER_SIZE)));
@@ -279,6 +290,7 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
         await fh.write(frameHdr, 0, FRAME_HEADER_SIZE, Number(pageOffset));
         await fh.write(table, 0, tableBytes, Number(writePos));
         crc = crc32Update(CRC_INIT, table);
+        const sha: Hash = createHash('sha256').update(table);
         writePos += BigInt(tableBytes);
 
         for (let i = 0; i < n; i++) {
@@ -288,13 +300,16 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
           while (remaining > 0) {
             const take = Math.min(remaining, SCRATCH_SIZE);
             fillDiag(scratch, take, s.firstRow + i, size, opts.seed, written);
-            crc = crc32Update(crc, scratch.subarray(0, take));
+            const piece = scratch.subarray(0, take);
+            crc = crc32Update(crc, piece);
+            sha.update(piece);
             await fh.write(scratch, 0, take, Number(writePos));
             writePos += BigInt(take);
             remaining -= take;
             written += take;
           }
         }
+        pageSha256 = sha.digest();
         // Rewrite frame header now that the CRC is known.
         encodeFrameHeader(frameHdr, s.columnId, s.codec, s.firstRow, s.rowCount, payloadLen, crc);
         await fh.write(frameHdr, 0, FRAME_HEADER_SIZE, Number(pageOffset));
@@ -309,6 +324,7 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
         rowCount: s.rowCount,
         pageCrc32: crc,
         reserved: 0,
+        pageSha256,
       });
     }
 
@@ -336,11 +352,21 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
     header.writeUInt32LE(FORMAT_VERSION, 4);
     await fh.write(header, 0, HEADER_SIZE, 0);
 
+    // ---- Batch credential (separate custody) ------------------------------
+    // 32 bytes <= 64-byte limit; confirms header + catalog, and through the
+    // per-page SHA-256 entries every data page in the batch.
+    const credential = computeBatchCredential(header, catFrame);
+    if (credential.length !== CREDENTIAL_SIZE) throw new Error('internal: credential size drift');
+    const credentialFile = outPath + '.cred';
+    await writeFile(credentialFile, credential);
+
     const summary: GenerateSummary = {
       ...opts,
       file: outPath,
       bytes: totalBytes,
       pages: entries.length,
+      credentialFile,
+      credentialHex: credential.toString('hex'),
       bigDiagPage: { firstRow: 1, rowCount: bigDiagRows, rawBytes: bigRaw },
       smallDiagPage: {
         firstRow: tailFirst,
