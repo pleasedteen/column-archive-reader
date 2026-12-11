@@ -2,11 +2,12 @@
  * Produce a corrupted copy of an LCAR archive.
  *
  * The trusted catalog is left untouched. Two targeted byte flips make:
- *   1. the big diagnostic page fail its per-page CRC-32 (its whole column
- *      segment becomes unreadable), and
+ *   1. the big diagnostic page fail its per-page CRC-32 via damage at the very
+ *      TAIL of its payload (its whole column segment becomes unreadable, while
+ *      later intact pages stay fully usable), and
  *   2. one service page fail, so some rows can no longer be proven to belong
  *      to another service and therefore become "review".
- * Later intact pages remain fully usable, proving page-level isolation.
+ * Page-level isolation keeps every other page, even of the same column, usable.
  */
 import { copyFile, open } from 'node:fs/promises';
 import { COLUMN_DIAG, COLUMN_SERVICE, FRAME_HEADER_SIZE } from './format';
@@ -16,7 +17,7 @@ export interface CorruptionPlan {
   archive: string;
   output: string;
   bigDiagPageOffset: bigint;
-  bigDiagOffsetTableBytes: number;
+  bigDiagPayloadLen: number;
   servicePageOffset: bigint;
   serviceOffsetTableBytes: number;
 }
@@ -39,7 +40,7 @@ export async function planCorruption(archive: string, output: string): Promise<C
       archive,
       output,
       bigDiagPageOffset: big.entry.pageOffset,
-      bigDiagOffsetTableBytes: 4 * (big.entry.rowCount + 1),
+      bigDiagPayloadLen: big.frame.payloadLen,
       servicePageOffset: svc.entry.pageOffset,
       serviceOffsetTableBytes: 4 * (svc.entry.rowCount + 1),
     };
@@ -64,11 +65,12 @@ async function flip(path: string, offset: bigint): Promise<void> {
 export async function corruptArchive(archive: string, output: string): Promise<CorruptionPlan> {
   await copyFile(archive, output);
   const plan = await planCorruption(archive, output);
-  // Flip a byte in the VALUE region (past the offset table) of the big diag
-  // page, so the offset table and zero-length rows stay parseable but the
-  // page payload CRC-32 fails, poisoning the whole column segment.
+  // Flip the LAST payload byte of the big diag page. Only the page tail is
+  // damaged: the offset table and every earlier value still parse, but the
+  // page-wide CRC-32 fails, so the reader must mark the WHOLE page's column
+  // segment unreadable rather than return partially-read bytes.
   const diagFlip =
-    plan.bigDiagPageOffset + BigInt(FRAME_HEADER_SIZE + plan.bigDiagOffsetTableBytes + 8192);
+    plan.bigDiagPageOffset + BigInt(FRAME_HEADER_SIZE + plan.bigDiagPayloadLen - 1);
   await flip(output, diagFlip);
   // Service page: flip inside its value region too (past its offset table).
   await flip(

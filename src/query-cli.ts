@@ -1,11 +1,13 @@
 /**
- * One-shot query entry point. Runs a single query, prints the JSON result on
- * stdout (diagnostic bytes as base64) and peak RSS on stderr, then exits.
+ * One-shot query entry point. Runs a single query, streams the JSON result on
+ * stdout (diagnostic bytes base64-encoded, including values larger than the
+ * memory budget) and reports peak RSS on stderr, then exits.
  * Spawning a fresh process per query is what makes the 160 MiB peak-RSS
  * guarantee independently measurable.
  */
 import { readFileSync } from 'node:fs';
 import { ArchiveReader, type QueryResult } from './reader';
+import { writeQueryJson } from './serialize';
 
 export interface CliParams {
   archive: string;
@@ -39,16 +41,17 @@ export function parseArgs(argv: string[]): CliParams {
   return { archive, service, minDurationMs };
 }
 
-export function resultToJson(result: QueryResult): string {
-  return JSON.stringify(result, (_key, value) => {
-    // Diag values: zero-length stays an empty base64 string (""), while an
-    // unreadable value carries readable:false and no data field at all.
-    if (value && typeof value === 'object' && 'bytes' in value && 'readable' in value) {
-      const v = value as { bytes: Buffer; readable: boolean };
-      return v.readable ? { readable: true, dataBase64: v.bytes.toString('base64') } : { readable: false };
-    }
-    return value;
-  });
+/** Write to a stream, returning a promise that resolves once drained. */
+function streamWriter(stream: NodeJS.WritableStream): (chunk: string) => Promise<void> {
+  return (chunk: string) =>
+    new Promise((resolve, reject) => {
+      if (!stream.write(chunk)) {
+        stream.once('drain', () => resolve());
+        stream.once('error', reject);
+      } else {
+        resolve();
+      }
+    });
 }
 
 export function currentRssKiB(): number {
@@ -63,8 +66,11 @@ async function main(): Promise<void> {
   const params = parseArgs(process.argv);
   const reader = await ArchiveReader.open(params.archive);
   try {
-    const result = await reader.query(params.service, params.minDurationMs);
-    process.stdout.write(resultToJson(result) + '\n');
+    const result: QueryResult = await reader.query(params.service, params.minDurationMs);
+    await writeQueryJson(reader, result, streamWriter(process.stdout));
+    await new Promise<void>((resolve, reject) =>
+      process.stdout.write('\n', (err) => (err ? reject(err) : resolve())),
+    );
     process.stderr.write(`peakRssKiB=${currentRssKiB()}\n`);
   } finally {
     await reader.close();

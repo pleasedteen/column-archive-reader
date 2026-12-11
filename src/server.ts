@@ -5,12 +5,15 @@
  *   GET /query?service=<name>&minDurationMs=<n>
  *
  * The archive handle is opened once and reused; each request runs the same
- * bounded-memory query path as the one-shot CLI.
+ * bounded-memory query path as the one-shot CLI. The JSON body is streamed
+ * straight onto the socket with backpressure: a client that reads slowly only
+ * stalls the writer (one 1 MiB chunk in flight), it never makes the server
+ * buffer a 200 MiB diagnostic or its base64 form.
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { URL } from 'node:url';
 import { ArchiveReader } from './reader';
-import { resultToJson } from './query-cli';
+import { writeQueryJson } from './serialize';
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -26,7 +29,7 @@ async function main(): Promise<void> {
   }
 
   const reader = await ArchiveReader.open(archive);
-  const send = (res: ServerResponse, code: number, body: string): void => {
+  const sendJson = (res: ServerResponse, code: number, body: string): void => {
     res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' });
     res.end(body);
   };
@@ -34,23 +37,45 @@ async function main(): Promise<void> {
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     if (req.method === 'GET' && url.pathname === '/health') {
-      send(res, 200, JSON.stringify({ ok: true }));
+      sendJson(res, 200, JSON.stringify({ ok: true }));
       return;
     }
     if (req.method === 'GET' && url.pathname === '/query') {
       const service = url.searchParams.get('service') ?? '';
       const minDurationMs = Number(url.searchParams.get('minDurationMs') ?? NaN);
       if (!service || !Number.isFinite(minDurationMs)) {
-        send(res, 400, JSON.stringify({ error: 'query requires service and numeric minDurationMs' }));
+        sendJson(res, 400, JSON.stringify({ error: 'query requires service and numeric minDurationMs' }));
         return;
       }
       reader
         .query(service, minDurationMs)
-        .then((result) => send(res, 200, resultToJson(result)))
-        .catch((err: Error) => send(res, 500, JSON.stringify({ error: err.message })));
+        .then(async (result) => {
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          // Every write resolves only once the socket has accepted (or drained)
+          // the bytes, so slow consumers bound the in-flight memory naturally.
+          const write = (chunk: string): Promise<void> =>
+            new Promise((resolve, reject) => {
+              if (!res.write(chunk)) {
+                res.once('drain', () => resolve());
+                res.once('error', reject);
+              } else {
+                resolve();
+              }
+            });
+          await writeQueryJson(reader, result, write);
+          res.end();
+        })
+        .catch((err: Error) => {
+          if (res.headersSent) res.destroy(err);
+          else sendJson(res, 500, JSON.stringify({ error: err.message }));
+        });
+      // A client disconnecting mid-stream must not leave a dangling query.
+      res.on('error', () => {
+        /* socket error (e.g. client gone); response already aborted */
+      });
       return;
     }
-    send(res, 404, JSON.stringify({ error: 'not found' }));
+    sendJson(res, 404, JSON.stringify({ error: 'not found' }));
   });
 
   server.listen(port, () => {
@@ -58,9 +83,13 @@ async function main(): Promise<void> {
   });
 
   const shutdown = (): void => {
+    // Stop accepting and release any in-flight keep-alive connections so the
+    // short-lived replay process can exit promptly after its request.
     server.close(() => {
+      server.closeAllConnections?.();
       reader.close().finally(() => process.exit(0));
     });
+    server.closeAllConnections?.();
   };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

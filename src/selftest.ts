@@ -24,7 +24,8 @@ import {
   type CatalogEntry,
 } from './format';
 import { crc32Buffer } from './crc';
-import { ArchiveReader } from './reader';
+import { ArchiveReader, INLINE_LIMIT, type DiagValue } from './reader';
+import { writeQueryJson, jsonString } from './serialize';
 
 interface TinyColumn {
   columnId: number;
@@ -132,6 +133,18 @@ function assert(cond: boolean, message: string): void {
   passed++;
 }
 
+/** Materialize a readable diagnostic regardless of inline vs. on-disk locator. */
+async function diagBytes(r: ArchiveReader, value: DiagValue): Promise<Buffer> {
+  return r.readDiagBytes(value);
+}
+
+/** Collect the streamed JSON into one string (test helper; small archives). */
+async function streamToString(r: ArchiveReader, q: Awaited<ReturnType<ArchiveReader['query']>>): Promise<string> {
+  const parts: string[] = [];
+  await writeQueryJson(r, q, (c) => void parts.push(c));
+  return parts.join('');
+}
+
 async function main(): Promise<void> {
   const dir = path.join(tmpdir(), 'lcar-selftest-' + process.pid);
   await mkdir(dir, { recursive: true });
@@ -173,10 +186,10 @@ async function main(): Promise<void> {
       const byRow = new Map(q.rows.map((x) => [x.row, x]));
       assert(q.rows.length === 4, `svcA>=100 returns 4 rows, got ${q.rows.length} (row3 below threshold, row1 other service)`);
       assert([...byRow.keys()].join(',') === '0,2,4,5', 'rows sorted and unique');
-      assert(byRow.get(0)!.diag.readable && byRow.get(0)!.diag.bytes.length === 0, 'zero-byte diag readable as empty');
-      assert(byRow.get(4)!.diag.bytes.equals(Buffer.from([0xff, 0xfe])), 'binary diag bytes preserved on row 4');
+      assert(byRow.get(0)!.diag.readable && (await diagBytes(r, byRow.get(0)!.diag)).length === 0, 'zero-byte diag readable as empty');
+      assert((await diagBytes(r, byRow.get(4)!.diag)).equals(Buffer.from([0xff, 0xfe])), 'binary diag bytes preserved on row 4');
       assert(byRow.get(2)!.class === 'hit' && byRow.get(0)!.class === 'hit', 'matching service + duration = hit');
-      assert(byRow.get(2)!.diag.bytes.equals(Buffer.from('x')), 'row 2 diagnostic content exact match');
+      assert((await diagBytes(r, byRow.get(2)!.diag)).equals(Buffer.from('x')), 'row 2 diagnostic content exact match');
       assert(q.poisonedPages.length === 0, 'no poisoned pages on intact archive');
     }
 
@@ -242,8 +255,7 @@ async function main(): Promise<void> {
       assert(byRow.has(0) && byRow.get(0)!.class === 'review', 'row0 service unreadable -> review');
       assert(byRow.has(1) && byRow.get(1)!.class === 'review', 'row1 cannot be proven different -> review');
       assert(!byRow.has(2), 'row2 provably below threshold -> skipped');
-      assert(byRow.get(0)!.diag.readable, 'diag column unaffected');
-    }
+      assert(byRow.get(0)!.diag.readable, 'diag column unaffected');    }
 
     // ---- 4. boundary mismatch poisons only that page -----------------------
     const f4 = path.join(dir, 'boundary.lcar');
@@ -307,14 +319,109 @@ async function main(): Promise<void> {
       ]);
       const r = await ArchiveReader.open(f7);
       const q = await r.query('svcA', 100);
-      await r.close();
       const byRow = new Map(q.rows.map((x) => [x.row, x]));
       assert(q.rows.length === N, 'all five rows returned');
-      assert(byRow.get(2)!.diag.bytes.equals(big), '2 MiB+ blob reassembled exactly across chunks');
-      assert(byRow.get(0)!.diag.bytes.length === 0 && byRow.get(4)!.diag.bytes.length === 0, 'zero rows stay empty');
-      assert(byRow.get(1)!.diag.bytes.equals(Buffer.from('tiny')), 'small blob before big blob intact');
-      assert(byRow.get(3)!.diag.bytes.equals(Buffer.from([1, 2, 3])), 'small blob after big blob intact');
+      assert((await diagBytes(r, byRow.get(2)!.diag)).equals(big), '2 MiB+ blob reassembled exactly across chunks');
+      assert(
+        (await diagBytes(r, byRow.get(0)!.diag)).length === 0 &&
+          (await diagBytes(r, byRow.get(4)!.diag)).length === 0,
+        'zero rows stay empty',
+      );
+      assert((await diagBytes(r, byRow.get(1)!.diag)).equals(Buffer.from('tiny')), 'small blob before big blob intact');
+      assert((await diagBytes(r, byRow.get(3)!.diag)).equals(Buffer.from([1, 2, 3])), 'small blob after big blob intact');
       assert(q.poisonedPages.length === 0, 'large intact page has no faults');
+
+      // Streamed JSON must be byte-identical to the compact JSON.stringify form.
+      const streamed = await streamToString(r, q);
+      const expectedRows = [];
+      for (const row of q.rows) {
+        expectedRows.push({
+          row: row.row,
+          class: row.class,
+          serviceName: row.serviceName,
+          durationMs: row.durationMs,
+          diag: row.diag.readable
+            ? { readable: true, dataBase64: (await diagBytes(r, row.diag)).toString('base64') }
+            : { readable: false },
+        });
+      }
+      const expectedJson = JSON.stringify({
+        service: 'svcA',
+        minDurationMs: 100,
+        totalRows: N,
+        skippedRows: 0,
+        rows: expectedRows,
+        poisonedPages: [],
+      });
+      assert(streamed === expectedJson, 'streamed JSON matches JSON.stringify exactly (key order, compact, escaping)');
+      assert(jsonString('a"b\\c\n\t') === JSON.stringify('a"b\\c\n\t'), 'jsonString escaping matches JSON.stringify');
+      await r.close();
+    }
+
+    // ---- 8. value above INLINE_LIMIT stays on disk as a locator ------------
+    const f8 = path.join(dir, 'locator.lcar');
+    {
+      const N = 3;
+      const giant = Buffer.allocUnsafe(INLINE_LIMIT + 777);
+      for (let i = 0; i < giant.length; i++) giant[i] = (i * 17 + 3) & 0xff;
+      const diagValues = [Buffer.from('a'), giant, Buffer.alloc(0)];
+      await writeTinyArchive(f8, N, [
+        { columnId: COLUMN_SERVICE, codec: CODEC_BLOB_TABLE, firstRow: 0, values: Array.from({ length: N }, () => Buffer.from('svcA')) },
+        { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: Array.from({ length: N }, () => 100n) },
+        { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values: diagValues },
+      ]);
+      const r = await ArchiveReader.open(f8);
+      const q = await r.query('svcA', 100);
+      const byRow = new Map(q.rows.map((x) => [x.row, x]));
+      const giantRow = byRow.get(1)!;
+      assert(giantRow.diag.readable && giantRow.diag.bytes === null && !!giantRow.diag.locator, 'oversized value is an on-disk locator, not a buffer');
+      assert((await diagBytes(r, giantRow.diag)).equals(giant), 'locator reads the full oversized value');
+      const streamed = await streamToString(r, q);
+      const parsed = JSON.parse(streamed) as { rows: { diag: { readable: boolean; dataBase64: string } }[] };
+      assert(
+        Buffer.from(parsed.rows[1].diag.dataBase64, 'base64').equals(giant),
+        'streamed base64 of the locator value decodes exactly',
+      );
+      assert(parsed.rows[2].diag.readable && parsed.rows[2].diag.dataBase64 === '', 'zero-length value stays an empty base64 string');
+      await r.close();
+    }
+
+    // ---- 9. damage only the TAIL byte of a diag page: whole page unreadable,
+    //         a later intact diag page still returns in order ----------------
+    const f9 = path.join(dir, 'tailcorrupt.lcar');
+    {
+      // Two independent diag pages: rows 0..1 and rows 2..3.
+      await writeTinyArchive(f9, 4, [
+        { columnId: COLUMN_SERVICE, codec: CODEC_BLOB_TABLE, firstRow: 0, values: ['svcA', 'svcA', 'svcA', 'svcA'].map((s) => Buffer.from(s)) },
+        { columnId: COLUMN_DURATION, codec: CODEC_INT64_TABLE, firstRow: 0, ints: [100n, 100n, 100n, 100n] },
+        { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 0, values: [Buffer.from('aa'), Buffer.from('bb')] },
+        { columnId: COLUMN_DIAG, codec: CODEC_BLOB_TABLE, firstRow: 2, values: [Buffer.from('cc'), Buffer.from('dd')] },
+      ]);
+      // Flip the final byte of the first diag page's frame (its payload tail).
+      // The first diag frame is located via the reader's trusted catalog.
+      const probe = await ArchiveReader.open(f9);
+      const { segments } = await probe.loadCatalog();
+      const firstDiag = segments[COLUMN_DIAG].filter((s) => s.entry.firstRow === 0)[0];
+      const tailOffset =
+        firstDiag.entry.pageOffset + BigInt(Number(firstDiag.entry.pageLength) - 1);
+      await probe.close();
+      await flipByte(f9, tailOffset);
+
+      const r = await ArchiveReader.open(f9);
+      const q = await r.query('svcA', 100);
+      const byRow = new Map(q.rows.map((x) => [x.row, x]));
+      assert(q.rows.map((x) => x.row).join(',') === '0,1,2,3', 'all rows still returned in original row order');
+      assert(!byRow.get(0)!.diag.readable && !byRow.get(1)!.diag.readable, 'whole tail-damaged page segment marked unreadable');
+      assert(byRow.get(2)!.diag.readable && byRow.get(3)!.diag.readable, 'later intact diag page stays readable');
+      assert(
+        (await diagBytes(r, byRow.get(3)!.diag)).equals(Buffer.from('dd')),
+        'later page content still byte-exact',
+      );
+      assert(
+        q.poisonedPages.some((p) => p.columnId === COLUMN_DIAG && p.firstRow === 0),
+        'tail corruption reported as a poisoned diag page',
+      );
+      await r.close();
     }
 
     console.log(`selftest: ${passed} assertions passed`);

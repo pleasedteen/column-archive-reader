@@ -10,6 +10,7 @@
  * so page order on disk is unrelated to row order. A companion .source.json
  * records every generated value for independent round-trip checking.
  */
+import { createHash } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import {
   COLUMN_DIAG,
@@ -53,6 +54,15 @@ const DURATION_PAGE_ROWS = 4000;
 const BIG_DIAG_ROWS = 60_000;
 const SCRATCH_SIZE = 256 * 1024;
 
+/**
+ * One single diagnostic value is deliberately larger than the whole-process
+ * memory budget. It lives on the big diag page and is forced onto a guaranteed
+ * target-service hit, so a query must return all of it without ever holding it
+ * (or its base64 form) resident at once.
+ */
+export const GIANT_DIAG_ROW = 1;
+export const GIANT_DIAG_BYTES = 200 * 1024 * 1024; // > 192 MiB, < 224 MiB page
+
 /** Deterministic PRNG (mulberry32). */
 export function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
@@ -63,6 +73,59 @@ export function mulberry32(seed: number): () => number {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/**
+ * Deterministic per-row diagnostic byte sizes for an archive built with these
+ * options. The big page reconciles to exactly its byte budget: one giant value
+ * (scaled for small test archives) plus equal shares, with the remainder on the
+ * last big-page row. Recomputable by any verifier without reading the archive.
+ */
+export function computeDiagSizes(opts: GenerateOptions): Int32Array {
+  const sizes = new Int32Array(opts.rows);
+  sizes[0] = 0; // anchor row: zero-length, readable
+  const bigDiagRows = Math.min(BIG_DIAG_ROWS, opts.rows - 1);
+  if (bigDiagRows <= 0) return sizes;
+  const budget = Math.round((opts.bigPageBytes * bigDiagRows) / BIG_DIAG_ROWS);
+  const giant = Math.min(GIANT_DIAG_BYTES, budget);
+  sizes[GIANT_DIAG_ROW] = giant;
+  const remaining = budget - giant;
+  const otherRows = bigDiagRows - 1; // rows 2..bigDiagRows
+  const share = Math.floor(remaining / otherRows);
+  for (let r = 2; r <= bigDiagRows; r++) sizes[r] = share;
+  sizes[bigDiagRows] += remaining - share * otherRows;
+  for (let r = bigDiagRows + 1; r < opts.rows; r++) {
+    sizes[r] = 64 + ((r * 37) % 900);
+    if (r % 97 === 0) sizes[r] = 0; // some empty rows on the tail page
+  }
+  return sizes;
+}
+
+/** Expected raw byte length of one diagnostic value. */
+export function expectedDiagSize(opts: GenerateOptions, row: number): number {
+  return computeDiagSizes(opts)[row] ?? 0;
+}
+
+/**
+ * Expected SHA-256 of one diagnostic value's raw bytes, re-generated with the
+ * same streaming fill the writer uses. Bounded memory: only a scratch buffer is
+ * ever resident, even for the 200 MiB giant value.
+ */
+export async function expectedDiagSha256(
+  opts: GenerateOptions,
+  row: number,
+): Promise<string> {
+  const size = expectedDiagSize(opts, row);
+  const hash = createHash('sha256');
+  const scratch = Buffer.allocUnsafe(SCRATCH_SIZE);
+  let written = 0;
+  while (written < size) {
+    const take = Math.min(SCRATCH_SIZE, size - written);
+    fillDiag(scratch, take, row, size, opts.seed, written);
+    hash.update(scratch.subarray(0, take));
+    written += take;
+  }
+  return hash.digest('hex');
 }
 
 interface PageSpec {
@@ -171,26 +234,21 @@ export async function generateArchive(outPath: string, opts: GenerateOptions): P
     // yields a few dozen hits for a target-service threshold query.
     durationOf[r] =
       rand() < 0.007 ? opts.minDurationMs + Math.floor(rand() * 500) : 1 + Math.floor(rand() * 900);
-    if (r <= bigDiagRows) {
-      diagSizeOf[r] = Math.max(1, Math.floor(bigPageBudget / bigDiagRows));
-    } else {
-      diagSizeOf[r] = 64 + ((r * 37) % 900);
-      if (r % 97 === 0) diagSizeOf[r] = 0; // some empty rows on the tail page
-    }
   }
 
-  // Reconcile the big page (rows 1..bigDiagRows) to exactly bigPageBudget raw
-  // bytes; equal shares plus a remainder assigned to the final big-page row.
-  const payers = Math.max(1, bigDiagRows);
-  const base = Math.floor(bigPageBudget / payers);
-  let assigned = 0;
-  for (let r = 1; r <= bigDiagRows; r++) {
-    diagSizeOf[r] = base;
-    assigned += base;
+  // Diagnostic sizes are deterministic from the options alone (no PRNG), so the
+  // same table can be recomputed by an external verifier via computeDiagSizes.
+  const diagSizes = computeDiagSizes(opts);
+  for (let r = 0; r < opts.rows; r++) diagSizeOf[r] = diagSizes[r];
+
+  // Force the giant-value row to be an unambiguous target-service hit, so the
+  // oversized diagnostic must be returned in full on an intact archive. Done
+  // after the PRNG draws above, so every other row keeps its deterministic draw.
+  if (opts.rows > 1) {
+    serviceOf[GIANT_DIAG_ROW] = opts.targetService;
+    durationOf[GIANT_DIAG_ROW] = opts.minDurationMs + 250;
   }
-  const remainder = bigPageBudget - assigned;
-  if (remainder < 0) throw new Error('big page reconciliation produced negative size');
-  diagSizeOf[bigDiagRows] += remainder;
+
   let bigRaw = 0;
   for (let r = 1; r <= bigDiagRows; r++) bigRaw += diagSizeOf[r];
   if (bigRaw !== bigPageBudget) throw new Error('internal: big page budget mismatch');
